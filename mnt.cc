@@ -217,6 +217,230 @@ std::unique_ptr<std::string> findWorkDir(nsj_t* nsj, const char* purpose) {
 	return nullptr;
 }
 
+static bool isSymlinkAt(int dir_fd, const char* name) {
+	struct stat st;
+	return fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
+}
+
+bool openParentAtNoFollow(int root_fd, const std::string& dst, bool allow_trailing_slash,
+    int* parent_fd_out, std::string* basename_out) {
+	if (!util::isSafeContainmentPath(dst)) {
+		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: %s", QC(dst));
+		return false;
+	}
+
+	const char* rel = util::stripLeadingSlashes(dst.c_str());
+	if (!rel[0]) {
+		*parent_fd_out = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+		if (*parent_fd_out < 0) {
+			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
+			return false;
+		}
+		*basename_out = ".";
+		return true;
+	}
+
+	std::string clean_rel(rel);
+	if (clean_rel.back() == '/') {
+		if (!allow_trailing_slash) {
+			LOG_E("Unsafe trailing slash in mount destination %s", QC(dst));
+			return false;
+		}
+		while (!clean_rel.empty() && clean_rel.back() == '/') {
+			clean_rel.pop_back();
+		}
+	}
+
+	const size_t last_slash = clean_rel.find_last_of('/');
+	if (last_slash == std::string::npos) {
+		*parent_fd_out = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+		if (*parent_fd_out < 0) {
+			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
+			return false;
+		}
+		*basename_out = clean_rel;
+		return true;
+	}
+
+	const std::string parent = clean_rel.substr(0, last_slash);
+	const std::string basename = clean_rel.substr(last_slash + 1);
+	if (basename.empty() || basename == "." || basename == "..") {
+		LOG_E("Unsafe mount destination basename in %s", QC(dst));
+		return false;
+	}
+
+	/*
+	 * Walk parent components one at a time with O_NOFOLLOW so symlinks
+	 * planted in an earlier bind-mounted source or -s symlink mount cannot
+	 * redirect mkdirat/openat outside the staging root before pivot_root.
+	 */
+	int prev_fd = root_fd;
+	bool close_prev = false;
+	for (const auto& component : util::strSplit(parent, '/')) {
+		if (component.empty()) {
+			continue;
+		}
+		if (component == "." || component == "..") {
+			LOG_E("Mount destination escapes containment via '%s' in %s",
+			    component.c_str(), QC(dst));
+			if (close_prev) {
+				close(prev_fd);
+			}
+			return false;
+		}
+
+		int next_fd = TEMP_FAILURE_RETRY(openat(
+		    prev_fd, component.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+		if (next_fd == -1 && errno == ENOENT) {
+			if (mkdirat(prev_fd, component.c_str(), 0755) == -1 && errno != EEXIST) {
+				const int saved_errno = errno;
+				if (saved_errno != EROFS ||
+				    !util::existsAsDirAt(prev_fd, component.c_str())) {
+					errno = saved_errno;
+					PLOG_W("mkdirat(%d, '%s') while resolving %s", prev_fd,
+					    component.c_str(), QC(dst));
+					if (close_prev) {
+						close(prev_fd);
+					}
+					return false;
+				}
+			}
+			next_fd = TEMP_FAILURE_RETRY(openat(prev_fd, component.c_str(),
+			    O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+		}
+		if (next_fd == -1) {
+			int saved = errno;
+			if (isSymlinkAt(prev_fd, component.c_str())) {
+				LOG_E("Refusing to traverse symlink component '%s' in mount "
+				      "destination %s",
+				    component.c_str(), QC(dst));
+			} else {
+				errno = saved;
+				PLOG_W("openat(%d, '%s', O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW) "
+				       "for %s",
+				    prev_fd, component.c_str(), QC(dst));
+			}
+			if (close_prev) {
+				close(prev_fd);
+			}
+			return false;
+		}
+		if (close_prev) {
+			close(prev_fd);
+		}
+		prev_fd = next_fd;
+		close_prev = true;
+	}
+
+	if (!close_prev) {
+		prev_fd = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+		if (prev_fd < 0) {
+			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
+			return false;
+		}
+	}
+	*parent_fd_out = prev_fd;
+	*basename_out = basename;
+	return true;
+}
+
+bool createMountTargetAt(int parent_fd, const char* basename, bool is_dir, const std::string& dst,
+    bool allow_file_over_symlink) {
+	if (is_dir) {
+		if (strcmp(basename, ".") == 0) {
+			return true;
+		}
+
+		struct stat st;
+		if (fstatat(parent_fd, basename, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+			if (S_ISDIR(st.st_mode)) {
+				return true;
+			}
+			if (S_ISLNK(st.st_mode)) {
+				LOG_E("Refusing to follow symlink at directory mount destination "
+				      "%s",
+				    QC(dst));
+				return false;
+			}
+			LOG_W("Mount destination %s exists and is not a directory", QC(dst));
+			return false;
+		}
+		if (errno != ENOENT) {
+			PLOG_W("fstatat(%d, '%s', AT_SYMLINK_NOFOLLOW) for %s", parent_fd, basename,
+			    QC(dst));
+			return false;
+		}
+
+		if (mkdirat(parent_fd, basename, 0711) == -1) {
+			const int saved_errno = errno;
+			if (saved_errno == EEXIST || saved_errno == EROFS) {
+				if (util::existsAsDirAt(parent_fd, basename)) {
+					return true;
+				}
+				if (isSymlinkAt(parent_fd, basename)) {
+					LOG_E("Refusing to follow symlink at directory mount "
+					      "destination %s",
+					    QC(dst));
+					return false;
+				}
+			}
+			errno = saved_errno;
+			PLOG_W("mkdirat(%d, '%s') for %s", parent_fd, basename, QC(dst));
+			return false;
+		}
+		return true;
+	}
+
+	struct stat st;
+	if (fstatat(parent_fd, basename, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (S_ISLNK(st.st_mode)) {
+			if (allow_file_over_symlink) {
+				LOG_D("Mount destination %s is a symlink; mounting directly onto "
+				      "symlink without following it",
+				    QC(dst));
+				return true;
+			}
+			LOG_E("Refusing to follow symlink at mount destination %s", QC(dst));
+			return false;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			LOG_W("Mount destination %s exists and is a directory", QC(dst));
+			return false;
+		}
+		return true;
+	}
+	if (errno != ENOENT) {
+		PLOG_W(
+		    "fstatat(%d, '%s', AT_SYMLINK_NOFOLLOW) for %s", parent_fd, basename, QC(dst));
+		return false;
+	}
+
+	int fd = TEMP_FAILURE_RETRY(openat(
+	    parent_fd, basename, O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644));
+	if (fd >= 0) {
+		close(fd);
+		return true;
+	}
+	if (errno == ELOOP) {
+		if (allow_file_over_symlink) {
+			LOG_D("Mount destination %s became a symlink; mounting directly onto "
+			      "symlink without following it",
+			    QC(dst));
+			return true;
+		}
+		LOG_E("Refusing to follow symlink at mount destination %s", QC(dst));
+		return false;
+	}
+	const int saved_errno = errno;
+	if ((saved_errno == EROFS || saved_errno == EACCES) &&
+	    util::existsAsRegAt(parent_fd, basename)) {
+		return true;
+	}
+	errno = saved_errno;
+	PLOG_W("openat(%d, '%s', O_CREAT|O_NOFOLLOW) for %s", parent_fd, basename, QC(dst));
+	return false;
+}
+
 static bool initNoCloneNs(nsj_t* nsj) {
 	/*
 	 * If CLONE_NEWNS is not used, we would be changing the global mount namespace, so simply

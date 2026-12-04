@@ -187,136 +187,12 @@ static bool remountWithLegacyMount(const mount_t& mpt) {
 
 static bool openMountForRemount(mount_t* mpt, int parent_fd, const char* basename) {
 	mpt->fd = util::syscall(__NR_open_tree, (uintptr_t)parent_fd, (uintptr_t)basename,
-	    (uintptr_t)OPEN_TREE_CLOEXEC);
+	    (uintptr_t)(OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW));
 	if (mpt->fd < 0) {
 		PLOG_W("open_tree(parent_fd, '%s')", basename);
 		return false;
 	}
 	mpt->mounted = true;
-	return true;
-}
-
-static bool createDirAt(int dir_fd, const char* path, mode_t mode) {
-	path = util::stripLeadingSlashes(path);
-	if (!path[0]) {
-		return true;
-	}
-	if (!util::isSafeContainmentPath(path)) {
-		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: '%s'", path);
-		return false;
-	}
-
-	/*
-	 * Walk one path component at a time with O_NOFOLLOW so a previously
-	 * planted symlink mount (-s) cannot redirect mkdirat/openat outside the
-	 * staging root. Multi-component mkdirat() follows intermediate symlinks.
-	 */
-	int prev_fd = dir_fd;
-	bool close_prev = false;
-	for (const auto& component : util::strSplit(path, '/')) {
-		if (component.empty()) {
-			continue;
-		}
-		if (component == "." || component == "..") {
-			LOG_E("Mount destination escapes containment via '%s' in '%s'",
-			    component.c_str(), path);
-			if (close_prev) {
-				close(prev_fd);
-			}
-			return false;
-		}
-
-		if (mkdirat(prev_fd, component.c_str(), mode) == -1 && errno != EEXIST) {
-			if (errno != EROFS || !util::existsAsDirAt(prev_fd, component.c_str())) {
-				PLOG_W("mkdirat(%d, '%s')", prev_fd, component.c_str());
-				if (close_prev) {
-					close(prev_fd);
-				}
-				return false;
-			}
-		}
-
-		int next_fd = TEMP_FAILURE_RETRY(
-		    openat(prev_fd, component.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-		if (next_fd == -1) {
-			PLOG_W("openat(%d, '%s', O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW)", prev_fd,
-			    component.c_str());
-			if (close_prev) {
-				close(prev_fd);
-			}
-			return false;
-		}
-		if (close_prev) {
-			close(prev_fd);
-		}
-		prev_fd = next_fd;
-		close_prev = true;
-	}
-	if (close_prev) {
-		close(prev_fd);
-	}
-	return true;
-}
-
-/* Open the parent directory of rel_dst under root_fd without following
- * symlinks; return the final basename for leaf operations. */
-static bool openParentAtNoFollow(
-    int root_fd, const char* rel_dst, int* parent_fd_out, std::string* basename_out) {
-	rel_dst = util::stripLeadingSlashes(rel_dst);
-	if (!rel_dst[0] || strcmp(rel_dst, ".") == 0) {
-		*parent_fd_out = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
-		if (*parent_fd_out < 0) {
-			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
-			return false;
-		}
-		*basename_out = ".";
-		return true;
-	}
-
-	const char* last_slash = strrchr(rel_dst, '/');
-	if (!last_slash) {
-		*parent_fd_out = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
-		if (*parent_fd_out < 0) {
-			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
-			return false;
-		}
-		*basename_out = rel_dst;
-		return true;
-	}
-
-	std::string parent(rel_dst, last_slash - rel_dst);
-	*basename_out = last_slash + 1;
-	if (basename_out->empty() || *basename_out == "." || *basename_out == "..") {
-		LOG_E("Unsafe mount destination basename in '%s'", rel_dst);
-		return false;
-	}
-	if (!createDirAt(root_fd, parent.c_str(), 0755)) {
-		return false;
-	}
-
-	/* Re-walk parent with O_NOFOLLOW to obtain the directory fd. */
-	int prev_fd = root_fd;
-	bool close_prev = false;
-	for (const auto& component : util::strSplit(parent, '/')) {
-		if (component.empty()) {
-			continue;
-		}
-		int next_fd = TEMP_FAILURE_RETRY(
-		    openat(prev_fd, component.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-		if (next_fd == -1) {
-			PLOG_W("openat(parent walk '%s')", component.c_str());
-			if (close_prev) {
-				close(prev_fd);
-			}
-			return false;
-		}
-		if (close_prev) {
-			close(prev_fd);
-		}
-		prev_fd = next_fd;
-		close_prev = true;
-	}
-	*parent_fd_out = prev_fd;
 	return true;
 }
 
@@ -579,19 +455,11 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
 		}
 	};
 
-	const char* rel_dst = util::stripLeadingSlashes(mpt->dst.c_str());
-	/* Empty / only-slashes dst means the jail root (represented as "."). */
-	if (!rel_dst[0]) {
-		rel_dst = ".";
-	} else if (!util::isSafeContainmentPath(rel_dst)) {
-		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: %s", QC(mpt->dst));
-		return false;
-	}
-
 	int parent_fd = -1;
 	std::string basename;
-	if (!openParentAtNoFollow(root_fd, rel_dst, &parent_fd, &basename)) {
-		LOG_W("Failed to resolve mount destination parents for '%s'", rel_dst);
+	if (!mnt::openParentAtNoFollow(
+		root_fd, mpt->dst, mpt->is_dir && !mpt->mpt->is_symlink(), &parent_fd, &basename)) {
+		LOG_W("Failed to resolve mount destination parents for %s", QC(mpt->dst));
 		return false;
 	}
 	defer {
@@ -602,21 +470,14 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
 		return mountSymlinkAt(mpt, parent_fd, basename.c_str());
 	}
 
-	if (mpt->is_dir) {
-		if (basename != "." && mkdirat(parent_fd, basename.c_str(), 0711) == -1 &&
-		    errno != EEXIST) {
-			if (errno != EROFS || !util::existsAsDirAt(parent_fd, basename.c_str())) {
-				PLOG_W("mkdirat(parent_fd, '%s')", basename.c_str());
-			}
-		}
-	} else {
-		int fd = openat(
-		    parent_fd, basename.c_str(), O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
-		if (fd >= 0) {
-			close(fd);
-		} else if (errno != EROFS || !util::existsAsRegAt(parent_fd, basename.c_str())) {
-			PLOG_W("openat(parent_fd, '%s', O_CREAT|O_NOFOLLOW)", basename.c_str());
-		}
+	/*
+	 * move_mount() below omits MOVE_MOUNT_T_SYMLINKS, so mounting a file
+	 * over a leaf symlink attaches directly to the symlink inode without
+	 * following it (supporting e.g. /etc/resolv.conf symlinks safely).
+	 */
+	if (!mnt::createMountTargetAt(parent_fd, basename.c_str(), mpt->is_dir, mpt->dst,
+		/*allow_file_over_symlink=*/true)) {
+		return false;
 	}
 
 	if (!mpt->mpt->src_content().empty()) {
@@ -868,7 +729,8 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		 * root_fd would otherwise be left stale, and if nothing was overmounted the
 		 * re-open simply returns an equivalent handle to the staging root.
 		 */
-		if (!util::stripLeadingSlashes(mpt.dst.c_str())[0]) {
+		if (util::isSafeContainmentPath(mpt.dst) &&
+		    !util::stripLeadingSlashes(mpt.dst.c_str())[0]) {
 			int nroot = openat(AT_FDCWD, destdir->c_str(),
 			    O_RDONLY | O_CLOEXEC | O_PATH | O_DIRECTORY);
 			if (nroot < 0) {

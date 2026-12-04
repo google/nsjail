@@ -154,44 +154,22 @@ static int tryMountRW(mount_t* mpt, const char* src, const char* dst) {
 	return res;
 }
 
-static bool createMountTarget(const std::string& path, bool is_dir) {
-	if (is_dir) {
-		if (mkdir(path.c_str(), 0711) == -1 && errno != EEXIST) {
-			if (errno != EROFS || !util::existsAsDir(path.c_str())) {
-				PLOG_W("mkdir('%s')", path.c_str());
-				return false;
-			}
-		}
-	} else {
-		int fd =
-		    TEMP_FAILURE_RETRY(open(path.c_str(), O_CREAT | O_RDONLY | O_CLOEXEC, 0644));
-		if (fd == -1) {
-			if (errno != EROFS || !util::existsAsReg(path.c_str())) {
-				PLOG_W("open('%s', O_CREAT)", path.c_str());
-				return false;
-			}
-			return true;
-		}
-		close(fd);
-	}
-	return true;
-}
-
-static bool mountSymlink(mount_t* mpt, const std::string& dstpath) {
+static bool mountSymlink(
+    mount_t* mpt, int parent_fd, const std::string& basename, const std::string& dstpath) {
 	LOG_D("Creating symlink: %s -> %s", mpt->src.c_str(), dstpath.c_str());
-	if (symlink(mpt->src.c_str(), dstpath.c_str()) == -1) {
+	if (symlinkat(mpt->src.c_str(), parent_fd, basename.c_str()) == -1) {
 		if (mpt->mpt->mandatory()) {
-			PLOG_E("symlink('%s' -> '%s')", mpt->src.c_str(), dstpath.c_str());
+			PLOG_E("symlinkat('%s' -> '%s')", mpt->src.c_str(), dstpath.c_str());
 			return false;
 		}
-		PLOG_W("symlink('%s' -> '%s') failed (non-mandatory)", mpt->src.c_str(),
+		PLOG_W("symlinkat('%s' -> '%s') failed (non-mandatory)", mpt->src.c_str(),
 		    dstpath.c_str());
 	}
 	return true;
 }
 
-static bool mountWithDynamicContent(
-    mount_t* mpt, const std::string& dstpath, const std::string& tmpdir) {
+static bool mountWithDynamicContent(mount_t* mpt, const std::string& mount_dst,
+    const std::string& dstpath, const std::string& tmpdir) {
 	static uint64_t counter = 0;
 	std::string srcpath = tmpdir + "/dynamic." + std::to_string(++counter);
 	defer {
@@ -215,7 +193,7 @@ static bool mountWithDynamicContent(
 	}
 
 	mpt->flags |= MS_BIND | MS_REC | MS_PRIVATE;
-	if (tryMountRW(mpt, srcpath.c_str(), dstpath.c_str()) == -1) {
+	if (tryMountRW(mpt, srcpath.c_str(), mount_dst.c_str()) == -1) {
 		PLOG_W("mount('%s' -> '%s')", srcpath.c_str(), dstpath.c_str());
 		return false;
 	}
@@ -247,6 +225,7 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 	}
 	std::string srcpath = mpt->src.empty() ? "none" : mpt->src;
 
+	static const bool have_proc_self_fd = (access("/proc/self/fd", X_OK) == 0);
 	/*
 	 * Mount the inode opened by prepareMountPoint(), not the path again: a
 	 * rename/symlink swap between validation and mount would otherwise let
@@ -255,7 +234,6 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 	 * for an already-open file descriptor, no path is re-resolved.
 	 */
 	if (mpt->src_fd >= 0 && !mpt->mpt->is_symlink()) {
-		static const bool have_proc_self_fd = (access("/proc/self/fd", X_OK) == 0);
 		if (have_proc_self_fd) {
 			srcpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
 			LOG_D("Bind source anchored to fd=%d %s", mpt->src_fd,
@@ -270,24 +248,74 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 		}
 	}
 
-	if (!util::createDirRecursively(dstpath.c_str())) {
-		LOG_W("Failed to create parent directories for '%s'", dstpath.c_str());
+	int root_fd = TEMP_FAILURE_RETRY(
+	    openat(AT_FDCWD, newroot, O_RDONLY | O_CLOEXEC | O_PATH | O_DIRECTORY));
+	if (root_fd == -1) {
+		PLOG_W("openat('%s', O_PATH|O_DIRECTORY)", newroot);
 		return false;
 	}
+	defer {
+		close(root_fd);
+	};
+
+	int parent_fd = -1;
+	std::string basename;
+	if (!mnt::openParentAtNoFollow(
+		root_fd, mpt->dst, mpt->is_dir && !mpt->mpt->is_symlink(), &parent_fd, &basename)) {
+		LOG_W("Failed to resolve mount destination parents for %s", QC(mpt->dst));
+		return false;
+	}
+	defer {
+		close(parent_fd);
+	};
 
 	if (mpt->mpt->is_symlink()) {
-		return mountSymlink(mpt, dstpath);
+		return mountSymlink(mpt, parent_fd, basename, dstpath);
 	}
 
-	if (!createMountTarget(dstpath, mpt->is_dir)) {
+	if (!mnt::createMountTargetAt(
+		parent_fd, basename.c_str(), mpt->is_dir, mpt->dst, have_proc_self_fd)) {
 		return false;
+	}
+
+	/*
+	 * Anchor the mount target to an O_PATH|O_NOFOLLOW handle via /proc/self/fd
+	 * so mount(2) never follows a leaf symlink (neither a pre-existing symlink
+	 * nor one raced in by a concurrent tenant). When /proc/self/fd is
+	 * unavailable, refuse any final-component symlink before path-based mount(2).
+	 */
+	std::string mount_dst = dstpath;
+	int target_fd = -1;
+	defer {
+		if (target_fd >= 0) {
+			close(target_fd);
+		}
+	};
+	if (have_proc_self_fd) {
+		target_fd = TEMP_FAILURE_RETRY(
+		    openat(parent_fd, basename.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
+		if (target_fd == -1) {
+			PLOG_W("openat(parent_fd, '%s', O_PATH|O_CLOEXEC|O_NOFOLLOW) for %s",
+			    basename.c_str(), QC(mpt->dst));
+			return false;
+		}
+		mount_dst = "/proc/self/fd/" + std::to_string(target_fd);
+	} else {
+		struct stat st;
+		if (fstatat(parent_fd, basename.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISLNK(st.st_mode)) {
+			LOG_E("Refusing to follow symlink at mount destination %s without "
+			      "/proc/self/fd",
+			    QC(mpt->dst));
+			return false;
+		}
 	}
 
 	if (!mpt->mpt->src_content().empty()) {
-		return mountWithDynamicContent(mpt, dstpath, tmpdir);
+		return mountWithDynamicContent(mpt, mount_dst, dstpath, tmpdir);
 	}
 
-	if (tryMountRW(mpt, srcpath.c_str(), dstpath.c_str()) == -1) {
+	if (tryMountRW(mpt, srcpath.c_str(), mount_dst.c_str()) == -1) {
 		if (errno == EACCES) {
 			PLOG_W("mount('%s' -> '%s'): try 'chmod o+x' on source path",
 			    srcpath.c_str(), dstpath.c_str());
@@ -372,16 +400,29 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 		return true;
 	}
 
-	const char* relative_dst = util::stripLeadingSlashes(mpt.dst.c_str());
-	std::string dst_path = normalizeMountPath(
-	    relative_dst[0] ? root_dir + "/" + relative_dst : root_dir);
-	char* canonical_dst_path = realpath(dst_path.c_str(), nullptr);
-	if (!canonical_dst_path) {
-		PLOG_W("realpath('%s')", dst_path.c_str());
+	char* canonical_root_ptr = realpath(root_dir.c_str(), nullptr);
+	if (!canonical_root_ptr) {
+		PLOG_W("realpath('%s')", root_dir.c_str());
 		return false;
 	}
-	dst_path = normalizeMountPath(canonical_dst_path);
+	const std::string canonical_root = normalizeMountPath(canonical_root_ptr);
+	free(canonical_root_ptr);
+
+	const char* relative_dst = util::stripLeadingSlashes(mpt.dst.c_str());
+	const std::string expected_dst = normalizeMountPath(
+	    relative_dst[0] ? canonical_root + "/" + relative_dst : canonical_root);
+	char* canonical_dst_path = realpath(expected_dst.c_str(), nullptr);
+	if (!canonical_dst_path) {
+		PLOG_W("realpath('%s')", expected_dst.c_str());
+		return false;
+	}
+	std::string dst_path = normalizeMountPath(canonical_dst_path);
 	free(canonical_dst_path);
+	if (dst_path != expected_dst) {
+		LOG_E("Refusing to remount %s: resolved path %s differs from expected %s",
+		    QC(mpt.dst), QC(dst_path), QC(expected_dst));
+		return false;
+	}
 	if (!remountOne(dst_path, mpt)) {
 		return false;
 	}
