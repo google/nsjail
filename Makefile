@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mnt_options_test tests/unotify_syscall_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mnt_options_test tests/unotify_syscall_test
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -172,6 +172,7 @@ tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-nstun-tcp-capacity
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
+	$(call run_test, ./tests/nstun_flow_limit_test, 0)
 	$(call run_test, ./tests/nstun_policy_test, 0)
 	$(call run_test, ./tests/nstun_ip_test, 0)
 	$(call run_test, ./tests/nstun_udp_peer_test, 0)
@@ -316,6 +317,9 @@ tests/nstun_tcp_capacity_test: tests/nstun_tcp_capacity_test.cc $(filter-out nsj
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< $(filter-out nsjail.o,$(OBJS)) $(LIBS) -o $@ $(LDFLAGS)
 
 tests/nstun_buffer_budget_test: tests/nstun_buffer_budget_test.cc nstun/buffer_budget.h
+	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< -o $@
+
+tests/nstun_flow_limit_test: tests/nstun_flow_limit_test.cc nstun/flow_limit.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< -o $@
 
 tests/nstun_policy_test: tests/nstun_policy_test.cc nstun/policy.cc logs.cc util.cc $(SRCS_PB_CXX) $(SRCS_PB_H)
