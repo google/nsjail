@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/mount_source_anchor_test tests/mnt_options_test tests/unotify_syscall_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mnt_options_test tests/unotify_syscall_test
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -156,7 +156,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
 
-.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink
+.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-nstun-tcp-capacity
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -169,7 +169,7 @@ test-mnt-dst-symlink: $(BIN)
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-nstun-tcp-capacity
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_policy_test, 0)
@@ -300,6 +300,20 @@ endif
 
 tests/util_msg_test: tests/util_msg_test.cc util.cc util.h logs.cc $(SRCS_PB_CXX) $(SRCS_PB_H)
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/util_msg_test.cc util.cc logs.cc $(SRCS_PB_CXX) -o $@ $(LDFLAGS)
+
+test-nstun-tcp-capacity: tests/nstun_tcp_capacity_test
+	@./tests/nstun_tcp_capacity_test; rc=$$?; \
+	if [ "$$rc" -eq 77 ]; then \
+		echo "SKIP: nstun_tcp_capacity_test (insufficient RLIMIT_NOFILE)"; \
+	elif [ "$$rc" -eq 0 ]; then \
+		echo "PASS: nstun_tcp_capacity_test"; \
+	else \
+		echo "FAIL: nstun_tcp_capacity_test (exit $$rc)"; \
+		exit 1; \
+	fi
+
+tests/nstun_tcp_capacity_test: tests/nstun_tcp_capacity_test.cc $(filter-out nsjail.o,$(OBJS)) $(LIBS)
+	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< $(filter-out nsjail.o,$(OBJS)) $(LIBS) -o $@ $(LDFLAGS)
 
 tests/nstun_buffer_budget_test: tests/nstun_buffer_budget_test.cc nstun/buffer_budget.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< -o $@
