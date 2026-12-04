@@ -390,12 +390,6 @@ static void handle_socks5_init_host(Context* ctx, TcpFlow* flow, int fd) {
 	}
 }
 
-static bool handle_socks5_init_guest(Context* ctx, TcpFlow* flow, std::span<const uint8_t> data) {
-	/* Guest data received during proxy negotiation - buffer it, don't forward yet. */
-	flow->rx_buffer.insert(flow->rx_buffer.end(), data.begin(), data.end());
-	return false;
-}
-
 static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 	socks5_max_buf buf;
 	while (true) {
@@ -565,10 +559,12 @@ static bool handle_data_transfer_guest(Context* ctx, TcpFlow* flow, std::span<co
 }
 
 static const TcpStateHandlers kStateTable[] = {
-    [(int)TcpState::SYN_SENT] = {handle_data_transfer_host, handle_data_transfer_guest},
-    [(int)TcpState::SOCKS5_INIT] = {handle_socks5_init_host, handle_socks5_init_guest},
-    [(int)TcpState::SOCKS5_CONNECTING] = {handle_socks5_connecting_host, handle_socks5_init_guest},
-    [(int)TcpState::HTTP_CONNECT_WAIT] = {handle_http_connect_wait_host, handle_socks5_init_guest},
+    [(int)TcpState::SYN_SENT] = {handle_data_transfer_host, handle_unsupported_state_guest},
+    [(int)TcpState::SOCKS5_INIT] = {handle_socks5_init_host, handle_unsupported_state_guest},
+    [(int)TcpState::SOCKS5_CONNECTING] = {handle_socks5_connecting_host,
+	handle_unsupported_state_guest},
+    [(int)TcpState::HTTP_CONNECT_WAIT] = {handle_http_connect_wait_host,
+	handle_unsupported_state_guest},
     [(int)TcpState::ESTABLISHED] = {handle_data_transfer_host, handle_data_transfer_guest},
     [(int)TcpState::FIN_WAIT_1] = {handle_data_transfer_host, handle_data_transfer_guest},
     [(int)TcpState::FIN_WAIT_2] = {handle_data_transfer_host, handle_data_transfer_guest},
@@ -672,76 +668,67 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 
 		/* Process ACKs from guest */
 		if (tcp->flags & NSTUN_TCP_FLAG_ACK) {
-			if (flow->state == TcpState::SYN_SENT) {
-				flow->state = TcpState::ESTABLISHED;
+			int32_t acked_bytes = ack - flow->ack_from_guest;
+			/*
+			 * RFC 793: an acceptable ACK must not acknowledge data
+			 * we never sent (SEG.ACK <= SND.NXT). Without this the
+			 * guest can advance tx_acked_offset past tx_buffer.size(),
+			 * which the framing in push_to_guest() relies on staying
+			 * within bounds.
+			 */
+			if (acked_bytes > 0 && (int32_t)(ack - flow->seq_to_guest) <= 0) {
 				flow->ack_from_guest = ack;
-				flow->syn_acked = true;
-			} else {
-				int32_t acked_bytes = ack - flow->ack_from_guest;
-				/*
-				 * RFC 793: an acceptable ACK must not acknowledge data
-				 * we never sent (SEG.ACK <= SND.NXT). Without this the
-				 * guest can advance tx_acked_offset past tx_buffer.size(),
-				 * which the framing in push_to_guest() relies on staying
-				 * within bounds.
-				 */
-				if (acked_bytes > 0 && (int32_t)(ack - flow->seq_to_guest) <= 0) {
-					flow->ack_from_guest = ack;
-					if (!flow->syn_acked) {
-						flow->syn_acked = true;
-						acked_bytes--;
-					}
-					if (flow->fin_sent && !flow->fin_acked &&
-					    ack == flow->seq_to_guest) {
-						flow->fin_acked = true;
-						acked_bytes--;
-					}
-					/* acked_bytes is now reliably >= 0 after the
-					 * SYN/FIN decrements above */
-					size_t advance =
-					    (acked_bytes > 0) ? (size_t)acked_bytes : 0;
-					flow->tx_acked_offset += advance;
-
-					size_t erase_len = flow->tx_acked_offset;
-					if (erase_len > flow->tx_buffer.size()) {
-						erase_len = flow->tx_buffer.size();
-					}
-
-					if (erase_len > 65536 ||
-					    erase_len == flow->tx_buffer.size()) {
-						flow->tx_buffer.erase(flow->tx_buffer.begin(),
-						    flow->tx_buffer.begin() + erase_len);
-						flow->tx_acked_offset -= erase_len;
-					}
-
-					if (flow->epoll_in_disabled && !flow->host_eof &&
-					    (flow->tx_buffer.size() - flow->tx_acked_offset <
-						TCP_TX_BUFFER_RESUME)) {
-						struct epoll_event ev = {
-						    .events = EPOLLIN | EPOLLERR | EPOLLHUP |
-							      (flow->epoll_out_registered
-								      ? (uint32_t)EPOLLOUT
-								      : 0),
-						    .data = {.fd = flow->host_fd}};
-						epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD,
-						    flow->host_fd, &ev);
-						flow->epoll_in_disabled = false;
-					}
-
-					push_to_guest(ctx, flow);
-				} else if (acked_bytes == 0 && data_len == 0 &&
-					   !(tcp->flags & (NSTUN_TCP_FLAG_FIN | NSTUN_TCP_FLAG_SYN |
-							      NSTUN_TCP_FLAG_RST))) {
-					/* Duplicate ACK -> Fast Retransmit */
-					flow->seq_to_guest = flow->ack_from_guest;
-					push_to_guest(ctx, flow);
+				if (!flow->syn_acked) {
+					flow->syn_acked = true;
+					acked_bytes--;
 				}
+				if (flow->fin_sent && !flow->fin_acked &&
+				    ack == flow->seq_to_guest) {
+					flow->fin_acked = true;
+					acked_bytes--;
+				}
+				/* acked_bytes is now reliably >= 0 after the
+				 * SYN/FIN decrements above */
+				size_t advance = (acked_bytes > 0) ? (size_t)acked_bytes : 0;
+				flow->tx_acked_offset += advance;
+
+				size_t erase_len = flow->tx_acked_offset;
+				if (erase_len > flow->tx_buffer.size()) {
+					erase_len = flow->tx_buffer.size();
+				}
+
+				if (erase_len > 65536 || erase_len == flow->tx_buffer.size()) {
+					flow->tx_buffer.erase(flow->tx_buffer.begin(),
+					    flow->tx_buffer.begin() + erase_len);
+					flow->tx_acked_offset -= erase_len;
+				}
+
+				if (flow->epoll_in_disabled && !flow->host_eof &&
+				    (flow->tx_buffer.size() - flow->tx_acked_offset <
+					TCP_TX_BUFFER_RESUME)) {
+					struct epoll_event ev = {
+					    .events =
+						EPOLLIN | EPOLLERR | EPOLLHUP |
+						(flow->epoll_out_registered ? (uint32_t)EPOLLOUT
+									    : 0),
+					    .data = {.fd = flow->host_fd}};
+					epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, flow->host_fd, &ev);
+					flow->epoll_in_disabled = false;
+				}
+
+				push_to_guest(ctx, flow);
+			} else if (flow->syn_acked && acked_bytes == 0 && data_len == 0 &&
+				   !(tcp->flags & (NSTUN_TCP_FLAG_FIN | NSTUN_TCP_FLAG_SYN |
+						      NSTUN_TCP_FLAG_RST))) {
+				/* Duplicate ACK -> Fast Retransmit */
+				flow->seq_to_guest = flow->ack_from_guest;
+				push_to_guest(ctx, flow);
 			}
 
 			if (flow->state == TcpState::FIN_WAIT_1 && ack == flow->seq_to_guest) {
 				flow->state = TcpState::FIN_WAIT_2;
 			}
-		} else if (data_len == 0 &&
+		} else if (flow->syn_acked && data_len == 0 &&
 			   !(tcp->flags &
 			       (NSTUN_TCP_FLAG_FIN | NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_RST))) {
 			flow->seq_to_guest = flow->ack_from_guest;
@@ -1398,7 +1385,8 @@ void TcpFlow::handle_host_event(Context* ctx, int fd, uint32_t events) {
 }
 
 void TcpFlow::periodic_check(Context* ctx, time_t now) {
-	if (this->seq_to_guest > this->ack_from_guest && (now - this->last_active >= 2)) {
+	if (this->syn_acked && this->seq_to_guest > this->ack_from_guest &&
+	    (now - this->last_active >= 2)) {
 		LOG_D("TCP RTO triggered for flow (fd=%d)", this->host_fd);
 		this->seq_to_guest = this->ack_from_guest;
 		push_to_guest(ctx, this);
