@@ -23,8 +23,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdlib.h>
+// clang-format off
+/* https://github.com/google/nsjail/issues/250 */
 #include <sys/mount.h>
+// clang-format on
+#include <linux/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -61,6 +66,7 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 	    .flags = 0,
 	    .is_dir = true,
 	    .mounted = false,
+	    .submounts_restricted = false,
 	    .fd = -1,
 	    .src_fd = -1,
 	};
@@ -199,8 +205,102 @@ static bool mountWithDynamicContent(mount_t* mpt, const std::string& mount_dst,
 	}
 
 	mpt->mounted = true;
+	mpt->submounts_restricted = true;
 	return true;
 }
+
+static std::string normalizeMountPath(const std::string& path) {
+	/* mountinfo reports canonical paths, without repeated or trailing slashes. */
+	std::string normalized;
+	normalized.reserve(path.size());
+	for (char ch : path) {
+		if (ch == '/' && !normalized.empty() && normalized.back() == '/') {
+			continue;
+		}
+		normalized.push_back(ch);
+	}
+	if (normalized.size() > 1 && normalized.back() == '/') {
+		normalized.pop_back();
+	}
+	return normalized;
+}
+
+#if defined(__NR_mount_setattr) && defined(MOUNT_ATTR_RDONLY) && defined(MOUNT_ATTR_NOSUID) &&     \
+    defined(MOUNT_ATTR_NODEV) && defined(MOUNT_ATTR_NOEXEC) && defined(AT_RECURSIVE) &&            \
+    defined(AT_SYMLINK_NOFOLLOW) && defined(AT_NO_AUTOMOUNT)
+static bool applyMountSetattr(const std::string& path, uintptr_t flags, bool recursive) {
+	struct mount_attr attr = {};
+
+	if (flags & MS_RDONLY) {
+		attr.attr_set |= MOUNT_ATTR_RDONLY;
+	}
+	if (flags & MS_NOSUID) {
+		attr.attr_set |= MOUNT_ATTR_NOSUID;
+	}
+	if (flags & MS_NODEV) {
+		attr.attr_set |= MOUNT_ATTR_NODEV;
+	}
+	if (flags & MS_NOEXEC) {
+		attr.attr_set |= MOUNT_ATTR_NOEXEC;
+	}
+
+	unsigned int at_flags = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
+	if (recursive) {
+		at_flags |= AT_RECURSIVE;
+	}
+
+	if (util::syscall(__NR_mount_setattr, (uintptr_t)AT_FDCWD, (uintptr_t)path.c_str(),
+		(uintptr_t)at_flags, (uintptr_t)&attr, sizeof(attr)) < 0) {
+		PLOG_D("mount_setattr('%s', flags=0x%" PRIx64 ", recursive=%d)", path.c_str(),
+		    (uint64_t)attr.attr_set, recursive ? 1 : 0);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Apply requested per-mount restrictions recursively to cloned submounts right
+ * after the bind mount is attached (before any later mounts are staged beneath
+ * it). This handles submounts with escaped characters, locked flags, autofs,
+ * stacked mounts, and inaccessible parent directories in a single kernel walk,
+ * while leaving the top mount writable during staging if its source was writable.
+ */
+static bool restrictSubtreeWithSetattr(const std::string& dstpath, uintptr_t flags) {
+	const std::string norm_dst = normalizeMountPath(dstpath);
+	const bool recursive_ro = (flags & (MS_REC | MS_RDONLY)) == (MS_REC | MS_RDONLY);
+
+	struct statvfs original_vfs = {};
+	if (recursive_ro && TEMP_FAILURE_RETRY(statvfs(norm_dst.c_str(), &original_vfs)) == -1) {
+		PLOG_D("statvfs('%s') before mount_setattr", norm_dst.c_str());
+		return false;
+	}
+
+	if (!applyMountSetattr(norm_dst, flags, /*recursive=*/true)) {
+		return false;
+	}
+
+	if (recursive_ro && !(original_vfs.f_flag & ST_RDONLY)) {
+		struct mount_attr writable_top = {};
+		writable_top.attr_clr = MOUNT_ATTR_RDONLY;
+		if (util::syscall(__NR_mount_setattr, (uintptr_t)AT_FDCWD,
+			(uintptr_t)norm_dst.c_str(),
+			(uintptr_t)(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT),
+			(uintptr_t)&writable_top, sizeof(writable_top)) < 0) {
+			PLOG_W(
+			    "mount_setattr(clear top-level readonly) for '%s'", norm_dst.c_str());
+		}
+	}
+	return true;
+}
+#else
+static bool applyMountSetattr(const std::string&, uintptr_t, bool) {
+	return false;
+}
+
+static bool restrictSubtreeWithSetattr(const std::string&, uintptr_t) {
+	return false;
+}
+#endif
 
 static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpdir) {
 	LOG_D("Mounting (legacy): %s", mnt::describeMountPt(*mpt->mpt).c_str());
@@ -329,11 +429,15 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 		return false;
 	}
 
+	if ((mpt->flags & MS_REC) && restrictSubtreeWithSetattr(dstpath, mpt->flags)) {
+		mpt->submounts_restricted = true;
+	}
+
 	mpt->mounted = true;
 	return true;
 }
 
-static unsigned long computeRemountFlags(const mount_t& mpt, const struct statvfs& vfs) {
+static unsigned long currentMountFlags(const struct statvfs& vfs) {
 	struct {
 		const unsigned long mount_flag;
 		const unsigned long vfs_flag;
@@ -349,17 +453,21 @@ static unsigned long computeRemountFlags(const mount_t& mpt, const struct statvf
 	    {MS_NOSYMFOLLOW, ST_NOSYMFOLLOW},
 	};
 
-	const unsigned long per_mountpoint_flags =
-	    MS_LAZYTIME | MS_MANDLOCK | MS_NOATIME | MS_NODEV | MS_NODIRATIME | MS_NOEXEC |
-	    MS_NOSUID | MS_RELATIME | MS_RDONLY | MS_SYNCHRONOUS | MS_NOSYMFOLLOW;
-
-	unsigned long flags = MS_REMOUNT | MS_BIND | (mpt.flags & per_mountpoint_flags);
+	unsigned long flags = 0;
 	for (const auto& i : mountPairs) {
 		if (vfs.f_flag & i.vfs_flag) {
 			flags |= i.mount_flag;
 		}
 	}
 	return flags;
+}
+
+static unsigned long computeRemountFlags(const mount_t& mpt, const struct statvfs& vfs) {
+	const unsigned long per_mountpoint_flags =
+	    MS_LAZYTIME | MS_MANDLOCK | MS_NOATIME | MS_NODEV | MS_NODIRATIME | MS_NOEXEC |
+	    MS_NOSUID | MS_RELATIME | MS_RDONLY | MS_SYNCHRONOUS | MS_NOSYMFOLLOW;
+
+	return MS_REMOUNT | MS_BIND | (mpt.flags & per_mountpoint_flags) | currentMountFlags(vfs);
 }
 
 static bool remountOne(const std::string& path, const mnt::mount_t& mpt) {
@@ -373,26 +481,55 @@ static bool remountOne(const std::string& path, const mnt::mount_t& mpt) {
 	LOG_D("Remounting '%s' with flags: %s", path.c_str(), mnt::flagsToStr(flags).c_str());
 
 	if (mount(path.c_str(), path.c_str(), nullptr, flags, nullptr) == -1) {
+		/*
+		 * Inside a user namespace, host read-only mounts carry MNT_LOCK_READONLY.
+		 * If the config asked for a writable mount with nosuid/nodev/noexec, retry
+		 * preserving MS_RDONLY so the security flags still take effect on locked-RO
+		 * mounts without preventing non-locked mounts from being restored to RW.
+		 */
+		if (errno == EPERM && !(flags & MS_RDONLY) && (vfs.f_flag & ST_RDONLY)) {
+			unsigned long ro_flags = flags | MS_RDONLY;
+			LOG_D("Retrying locked-RO remount '%s' with flags: %s", path.c_str(),
+			    mnt::flagsToStr(ro_flags).c_str());
+			if (mount(path.c_str(), path.c_str(), nullptr, ro_flags, nullptr) == 0) {
+				return true;
+			}
+			PLOG_W("mount('%s', flags=%s)", path.c_str(),
+			    mnt::flagsToStr(ro_flags).c_str());
+			return false;
+		}
 		PLOG_W("mount('%s', flags=%s)", path.c_str(), mnt::flagsToStr(flags).c_str());
 		return false;
 	}
 	return true;
 }
 
-static std::string normalizeMountPath(const std::string& path) {
-	/* mountinfo reports canonical paths, without repeated or trailing slashes. */
-	std::string normalized;
-	normalized.reserve(path.size());
-	for (char ch : path) {
-		if (ch == '/' && !normalized.empty() && normalized.back() == '/') {
+/*
+ * Mount points in /proc/self/mountinfo escape space, tab, newline and backslash
+ * as 3-digit octal sequences (\040, \011, \012, \134). Decode them before prefix
+ * matching and calling statvfs()/mount().
+ */
+static bool decodeMountInfoPath(const char* begin, const char* end, std::string* decoded) {
+	decoded->clear();
+	decoded->reserve(end - begin);
+
+	for (const char* p = begin; p < end; p++) {
+		if (*p != '\\') {
+			decoded->push_back(*p);
 			continue;
 		}
-		normalized.push_back(ch);
+		if (end - p < 4 || p[1] < '0' || p[1] > '3' || p[2] < '0' || p[2] > '7' ||
+		    p[3] < '0' || p[3] > '7') {
+			return false;
+		}
+		const unsigned int val = ((p[1] - '0') << 6) | ((p[2] - '0') << 3) | (p[3] - '0');
+		if (val == 0) {
+			return false;
+		}
+		decoded->push_back(static_cast<char>(val));
+		p += 3;
 	}
-	if (normalized.size() > 1 && normalized.back() == '/') {
-		normalized.pop_back();
-	}
-	return normalized;
+	return true;
 }
 
 bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
@@ -423,21 +560,22 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 		    QC(mpt.dst), QC(dst_path), QC(expected_dst));
 		return false;
 	}
-	if (!remountOne(dst_path, mpt)) {
+
+	const bool top_ok = ((mpt.flags & MS_RDONLY) &&
+				applyMountSetattr(dst_path, mpt.flags, /*recursive=*/false)) ||
+			    remountOne(dst_path, mpt);
+	if (!top_ok) {
 		return false;
 	}
 
 	/*
 	 * Every bind is forced recursive (MS_REC), so a bind whose source subtree
-	 * contains nested mounts clones those submounts into the jail. The MS_REMOUNT
-	 * above re-applies the requested per-mount flags (nosuid/nodev/noexec/...) only
-	 * to the top mount, leaving nested submounts with their original
-	 * suid/dev/exec-permitting attributes. Re-apply the flags to each submount so
-	 * the requested restrictions cover the whole cloned subtree -- matching the
-	 * recursive read-only pass and the new-mount-API backend, which applies the
-	 * attributes with mount_setattr(AT_RECURSIVE).
+	 * contains nested mounts clones those submounts into the jail. If
+	 * restrictSubtreeWithSetattr() could not lock down the cloned subtree at
+	 * mount time (e.g. kernel < 5.12 or seccomp blocking mount_setattr), fall
+	 * back to walking /proc/self/mountinfo and re-flagging each submount.
 	 */
-	if (mpt.flags & MS_REC) {
+	if ((mpt.flags & MS_REC) && !mpt.submounts_restricted) {
 		FILE* f = fopen("/proc/self/mountinfo", "re");
 		if (f == nullptr) {
 			PLOG_W("fopen('/proc/self/mountinfo')");
@@ -463,7 +601,11 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 			if (endp == nullptr) {
 				continue;
 			}
-			std::string mp(p, endp - p);
+			std::string mp;
+			if (!decodeMountInfoPath(p, endp, &mp)) {
+				LOG_W("Malformed mount point in /proc/self/mountinfo");
+				continue;
+			}
 			if (mp != dst_path && mp.compare(0, prefix.size(), prefix) == 0 &&
 			    !remountOne(mp, mpt)) {
 				/* Best-effort; remountOne logs any submount it cannot re-flag */
@@ -526,9 +668,14 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	}
 
 	if (!nsj->is_root_rw) {
-		if (mount(destdir->c_str(), destdir->c_str(), nullptr,
-			MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr) == -1) {
-			PLOG_E("mount('%s', MS_REMOUNT|MS_BIND|MS_RDONLY)", destdir->c_str());
+		unsigned long flags = MS_REMOUNT | MS_BIND | MS_RDONLY;
+		struct statvfs vfs;
+		if (TEMP_FAILURE_RETRY(statvfs(destdir->c_str(), &vfs)) == 0) {
+			flags |= currentMountFlags(vfs);
+		}
+		if (mount(destdir->c_str(), destdir->c_str(), nullptr, flags, nullptr) == -1) {
+			PLOG_E("mount('%s', flags=%s)", destdir->c_str(),
+			    mnt::flagsToStr(flags).c_str());
 			return nullptr;
 		}
 	}

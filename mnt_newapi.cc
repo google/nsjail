@@ -104,10 +104,12 @@ static bool applyMountFlags(
 	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t)"",
 		(uintptr_t)(AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0)), (uintptr_t)&attr,
 		sizeof(attr)) < 0) {
+		const int saved_errno = errno;
 		if (log_error) {
 			PLOG_W("mount_setattr(fd=%d, flags=0x%" PRIx64 ")", fd,
 			    (uint64_t)attr.attr_set);
 		}
+		errno = saved_errno;
 		return false;
 	}
 	return true;
@@ -182,17 +184,6 @@ static bool remountWithLegacyMount(const mount_t& mpt) {
 		PLOG_W("mount('%s', flags=%s)", mpt.dst.c_str(), mnt::flagsToStr(flags).c_str());
 		return false;
 	}
-	return true;
-}
-
-static bool openMountForRemount(mount_t* mpt, int parent_fd, const char* basename) {
-	mpt->fd = util::syscall(__NR_open_tree, (uintptr_t)parent_fd, (uintptr_t)basename,
-	    (uintptr_t)(OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW));
-	if (mpt->fd < 0) {
-		PLOG_W("open_tree(parent_fd, '%s')", basename);
-		return false;
-	}
-	mpt->mounted = true;
 	return true;
 }
 
@@ -345,13 +336,14 @@ static bool mountDynamicContentAt(mount_t* mpt, int root_fd, int parent_fd, cons
 		unlinkat(root_fd, src_rel.c_str(), 0);
 		return false;
 	}
-	close(mnt_fd);
-
 	if (unlinkat(root_fd, src_rel.c_str(), 0) == -1) {
 		PLOG_W("unlinkat(root_fd, '%s')", src_rel.c_str());
 	}
 
-	return openMountForRemount(mpt, parent_fd, basename);
+	/* Keep mnt_fd pinned to this attached mount for deferred remountPt(). */
+	mpt->fd = mnt_fd;
+	mpt->mounted = true;
+	return true;
 }
 
 static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
@@ -417,7 +409,7 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 	const uintptr_t early_flags = recursive_ro ? mpt->flags : (mpt->flags & ~MS_RDONLY);
 	if (!applyMountFlags(mnt_fd, early_flags, true, (mpt->flags & MS_REC) != 0)) {
 		LOG_W("Failed to apply mount flags to '%s'", basename);
-		if (recursive_ro) {
+		if (recursive_ro || (early_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC))) {
 			close(mnt_fd);
 			return false;
 		}
@@ -439,9 +431,11 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 		close(mnt_fd);
 		return false;
 	}
-	close(mnt_fd);
 
-	return openMountForRemount(mpt, parent_fd, basename);
+	/* Keep mnt_fd pinned to this attached mount for deferred remountPt(). */
+	mpt->fd = mnt_fd;
+	mpt->mounted = true;
+	return true;
 }
 
 static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
@@ -510,9 +504,11 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
 		close(mnt_fd);
 		return false;
 	}
-	close(mnt_fd);
 
-	return openMountForRemount(mpt, parent_fd, basename.c_str());
+	/* Keep mnt_fd pinned to this attached mount for deferred remountPt(). */
+	mpt->fd = mnt_fd;
+	mpt->mounted = true;
+	return true;
 }
 
 static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
@@ -523,6 +519,7 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 	    .flags = 0,
 	    .is_dir = true,
 	    .mounted = false,
+	    .submounts_restricted = false,
 	    .fd = -1,
 	    .src_fd = -1,
 	};
@@ -625,14 +622,27 @@ bool remountPt(mnt::mount_t& mpt) {
 		return true;
 	}
 
-	close(mpt.fd);
+	const int fd = mpt.fd;
 	mpt.fd = -1;
+	defer {
+		close(fd);
+	};
 
-	if (!remountWithLegacyMount(mpt)) {
-		LOG_W("Failed to apply final flags to '%s'", mpt.dst.c_str());
-		return false;
+	/*
+	 * Apply final attributes directly to the pinned mount fd without AT_RECURSIVE:
+	 * doBindMountAt() already applied recursive attributes to cloned submounts
+	 * before attaching, and applying recursively here would clobber later writable
+	 * mounts staged beneath this mount point.
+	 */
+	if (applyMountFlags(fd, mpt.flags, /*log_error=*/true, /*recursive=*/false)) {
+		return true;
 	}
-	return true;
+	if (errno == ENOSYS && remountWithLegacyMount(mpt)) {
+		return true;
+	}
+
+	LOG_W("Failed to apply final flags to '%s'", mpt.dst.c_str());
+	return false;
 }
 
 std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t>* mounted_mpts) {
@@ -702,6 +712,7 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	};
 
 	/* Build entire mount tree using fd-relative operations */
+	bool root_overmounted = false;
 	for (const auto& proto : nsj->njc.mount()) {
 		mount_t mpt = prepareMountPoint(proto);
 
@@ -731,6 +742,9 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		 */
 		if (util::isSafeContainmentPath(mpt.dst) &&
 		    !util::stripLeadingSlashes(mpt.dst.c_str())[0]) {
+			if (mpt.mounted && !mpt.mpt->is_symlink()) {
+				root_overmounted = true;
+			}
 			int nroot = openat(AT_FDCWD, destdir->c_str(),
 			    O_RDONLY | O_CLOEXEC | O_PATH | O_DIRECTORY);
 			if (nroot < 0) {
@@ -742,12 +756,17 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		}
 	}
 
-	if (!nsj->is_root_rw) {
+	/*
+	 * If no mount replaced '/', harden the staging tmpfs root itself without
+	 * AT_RECURSIVE so later writable mounts (and their submounts) are not forced
+	 * read-only. When '/' was overmounted (e.g. --chroot /), that mount entry's
+	 * doBindMountAt() + remountPt() already control its and its submounts' RO state.
+	 */
+	if (!nsj->is_root_rw && !root_overmounted) {
 		struct mount_attr ro_attr = {};
 		ro_attr.attr_set = MOUNT_ATTR_RDONLY;
 		if (util::syscall(__NR_mount_setattr, (uintptr_t)root_fd, (uintptr_t)"",
-			(uintptr_t)(AT_EMPTY_PATH | AT_RECURSIVE), (uintptr_t)&ro_attr,
-			sizeof(ro_attr)) < 0) {
+			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&ro_attr, sizeof(ro_attr)) < 0) {
 			PLOG_E("mount_setattr(root_fd, MOUNT_ATTR_RDONLY)");
 			return nullptr;
 		}
