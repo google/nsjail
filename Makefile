@@ -306,7 +306,7 @@ tests/nstun_policy_test: tests/nstun_policy_test.cc nstun/policy.cc logs.cc util
 tests/nstun_ip_test: tests/nstun_ip_test.cc nstun/ip.cc nstun/net_defs.h logs.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/nstun_ip_test.cc nstun/ip.cc -o $@
 
-tests/nstun_udp_peer_test: tests/nstun_udp_peer_test.cc nstun/udp_peer.h nstun/core.h
+tests/nstun_udp_peer_test: tests/nstun_udp_peer_test.cc nstun/udp_peer.h nstun/core.h nstun/encap.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/nstun_udp_peer_test.cc -o $@
 
 tests/mnt_options_test: tests/mnt_options_test.cc mnt_options.h
