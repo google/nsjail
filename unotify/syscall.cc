@@ -15,6 +15,7 @@
 
 #include "logs.h"
 #include "macros.h"
+#include "missing_defs.h"
 #include "unotify/syscall_defs.h"
 #include "util.h"
 
@@ -134,9 +135,8 @@ static std::vector<std::string> readStringArrayFromMem(pid_t pid, uint64_t addr,
 	return arr;
 }
 
-static std::string getAbsPath(pid_t pid, int dirfd, const std::string& raw_path) {
-	if (raw_path.empty() || raw_path[0] == '/') return raw_path;
-
+/* Resolves what a dirfd (or the cwd for AT_FDCWD) of the tracee currently points at. */
+static bool readDirfdLink(pid_t pid, int dirfd, std::string* out) {
 	std::string link_path;
 	if (dirfd == AT_FDCWD || dirfd == -100) {
 		link_path = "/proc/" + std::to_string(pid) + "/cwd";
@@ -146,10 +146,18 @@ static std::string getAbsPath(pid_t pid, int dirfd, const std::string& raw_path)
 
 	char buf[PATH_MAX];
 	ssize_t len = readlink(link_path.c_str(), buf, sizeof(buf) - 1);
-	if (len <= 0) return raw_path;	// fallback
+	if (len <= 0) return false;
 	buf[len] = '\0';
+	*out = buf;
+	return true;
+}
 
-	std::string abs_path = buf;
+static std::string getAbsPath(pid_t pid, int dirfd, const std::string& raw_path) {
+	if (raw_path.empty() || raw_path[0] == '/') return raw_path;
+
+	std::string abs_path;
+	if (!readDirfdLink(pid, dirfd, &abs_path)) return raw_path;  // fallback
+
 	if (abs_path.back() != '/') abs_path += '/';
 	abs_path += raw_path;
 	return abs_path;
@@ -224,11 +232,22 @@ static Stat_Path_Type getStatInfo(const std::string& path) {
 	return Stat_Path_Type_UNKNOWN;
 }
 
+static void fillPathTypes(pid_t pid, PathInfoRecord* out_rec) {
+	/* An empty path never names anything, and prefixing it with the jail root would
+	 * stat the root directory itself. */
+	if (out_rec->path.empty()) {
+		out_rec->jail_type = Stat_Path_Type_NONEXISTENT;
+		out_rec->main_type = Stat_Path_Type_NONEXISTENT;
+		return;
+	}
+	out_rec->jail_type = getStatInfo("/proc/" + std::to_string(pid) + "/root" + out_rec->path);
+	out_rec->main_type = getStatInfo(out_rec->path);
+}
+
 static void populatePathInfo(pid_t pid, int dirfd, uint64_t addr, PathInfoRecord* out_rec) {
 	std::string raw_path = readStringFromMem(pid, addr);
 	out_rec->path = getAbsPath(pid, dirfd, raw_path);
-	out_rec->jail_type = getStatInfo("/proc/" + std::to_string(pid) + "/root" + out_rec->path);
-	out_rec->main_type = getStatInfo(out_rec->path);
+	fillPathTypes(pid, out_rec);
 }
 
 /* sockaddr decoder */
@@ -414,6 +433,7 @@ static void decodeSyscallArgs(
 	__u64* args = req->data.args;
 	int current_dirfd = AT_FDCWD;
 	PathInfoRecord* last_path = nullptr;
+	int last_path_dirfd = AT_FDCWD;
 	std::string last_socket_type;
 
 	bool is_32bit = false;
@@ -441,6 +461,7 @@ static void decodeSyscallArgs(
 			}
 			populatePathInfo(req->pid, current_dirfd, arg, target);
 			last_path = target;
+			last_path_dirfd = current_dirfd;
 			current_dirfd = AT_FDCWD;
 			break;
 		}
@@ -457,6 +478,19 @@ static void decodeSyscallArgs(
 		case ArgRole::FLAGS:
 			if (last_path) {
 				getFileMode((int)arg, last_path);
+			}
+			break;
+
+		case ArgRole::ATFLAGS:
+			/* With AT_EMPTY_PATH an empty path names the dirfd itself (or the cwd for
+			 * AT_FDCWD), which is how glibc's fstat() reaches newfstatat(). */
+			if ((arg & AT_EMPTY_PATH) && last_path && last_path->path.empty()) {
+				std::string target;
+				if (readDirfdLink(req->pid, last_path_dirfd, &target) &&
+				    target[0] == '/') {
+					last_path->path = target;
+					fillPathTypes(req->pid, last_path);
+				}
 			}
 			break;
 

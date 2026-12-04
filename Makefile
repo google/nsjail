@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/nstun_buffer_budget_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/mount_source_anchor_test
+TEST_BINS = tests/nstun_buffer_budget_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/mount_source_anchor_test tests/unotify_empty_path_helper
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -159,7 +159,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --rlimit_cpu 1.5 --help > /dev/null, 255)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 
-.PHONY: test test-newapi-recursive-readonly
+.PHONY: test test-newapi-recursive-readonly test-unotify-empty-path
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -169,7 +169,16 @@ test-newapi-recursive-readonly: $(BIN)
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly
+tests/unotify_empty_path_helper: tests/unotify_empty_path_helper.c
+	$(CC) -O2 -Wall -o $@ $<
+
+# Requires root and --seccomp_unotify support. Exit 77 is a capability skip.
+test-unotify-empty-path: $(BIN) tests/unotify_empty_path_helper
+	@./tests/unotify_empty_path.sh ./nsjail ./tests/unotify_empty_path_helper; ret=$$?; \
+	  if [ "$$ret" -eq 77 ]; then echo "SKIP: unotify empty path test"; \
+	  elif [ "$$ret" -ne 0 ]; then exit "$$ret"; fi
+
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-unotify-empty-path
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_policy_test, 0)
 	$(call run_test, ./tests/nstun_ip_test, 0)
@@ -335,7 +344,7 @@ unotify/unotify.o: unotify/syscall.h util.h
 unotify/stats.o: unotify/stats.h nsjail.h config.pb.h unotify/record.h
 unotify/stats.o: unotify/unotify.pb.h logs.h util.h
 unotify/syscall.o: unotify/syscall.h unotify/record.h unotify/unotify.pb.h
-unotify/syscall.o: logs.h macros.h unotify/syscall_defs.h util.h nsjail.h
+unotify/syscall.o: logs.h macros.h missing_defs.h unotify/syscall_defs.h util.h nsjail.h
 unotify/syscall.o: config.pb.h
 util.o: util.h nsjail.h config.pb.h logs.h macros.h missing_defs.h
 nstun/nstun.o: nstun/nstun.h nstun/core.h nstun/buffer_budget.h
