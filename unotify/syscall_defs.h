@@ -21,7 +21,7 @@ enum class SyscallCategory : uint8_t {
  * The generic decoder processes args[0..5] left-to-right, maintaining:
  *   current_dirfd    - set by DIRFD, consumed+reset by PATH
  *   last_socket_type - set by FD, consumed by SADDR
- *   last_path        - set by PATH, consumed by FLAGS/OHOW
+ *   last_path        - set by PATH, consumed by FLAGS/OHOW/ATFLAGS
  */
 enum class ArgRole : uint8_t {
 	SKIP,    /* Don't decode this argument */
@@ -38,6 +38,7 @@ enum class ArgRole : uint8_t {
 	SADDR,   /* sockaddr ptr; next arg must be ALEN */
 	ALEN,    /* sockaddr length; consumed by preceding SADDR */
 	IFLAGS,  /* Integer flags -> "flags=N" */
+	ATFLAGS, /* AT_* flags; AT_EMPTY_PATH resolves an empty last_path to its dirfd */
 
 	DOMAIN,  /* Socket domain -> getDomainStr */
 	STYPE,   /* Socket type -> getTypeStr */
@@ -188,7 +189,7 @@ static constexpr SyscallDef kTracedSyscalls[] = {
 #endif /* __NR_openat2 */
 #ifdef __NR_newfstatat
 	{__NR_newfstatat, "newfstatat", "newfstatat", SyscallCategory::FS,
-	    {A::DIRFD, A::PATH, A::SKIP, A::SKIP, A::SKIP, A::SKIP}},
+	    {A::DIRFD, A::PATH, A::SKIP, A::ATFLAGS, A::SKIP, A::SKIP}},
 #endif /* __NR_newfstatat */
 	/*
 	 * statx(dirfd, path, flags, mask, statxbuf). Modern glibc/coreutils
@@ -198,7 +199,7 @@ static constexpr SyscallDef kTracedSyscalls[] = {
 	 */
 #ifdef __NR_statx
 	{__NR_statx, "statx", "statx", SyscallCategory::FS,
-	    {A::DIRFD, A::PATH, A::SKIP, A::SKIP, A::SKIP, A::SKIP}},
+	    {A::DIRFD, A::PATH, A::ATFLAGS, A::SKIP, A::SKIP, A::SKIP}},
 #endif /* __NR_statx */
 #ifdef __NR_faccessat
 	{__NR_faccessat, "faccessat", "faccessat", SyscallCategory::FS,
@@ -212,7 +213,7 @@ static constexpr SyscallDef kTracedSyscalls[] = {
 	 */
 #ifdef __NR_faccessat2
 	{__NR_faccessat2, "faccessat2", "faccessat2", SyscallCategory::FS,
-	    {A::DIRFD, A::PATH, A::ACCESS, A::SKIP, A::SKIP, A::SKIP}},
+	    {A::DIRFD, A::PATH, A::ACCESS, A::ATFLAGS, A::SKIP, A::SKIP}},
 #endif /* __NR_faccessat2 */
 #ifdef __NR_fchmodat
 	{__NR_fchmodat, "fchmodat", "fchmodat", SyscallCategory::FS,
@@ -220,7 +221,7 @@ static constexpr SyscallDef kTracedSyscalls[] = {
 #endif /* __NR_fchmodat */
 #ifdef __NR_fchownat
 	{__NR_fchownat, "fchownat", "fchownat", SyscallCategory::FS,
-	    {A::DIRFD, A::PATH, A::UID, A::GID, A::SKIP, A::SKIP}},
+	    {A::DIRFD, A::PATH, A::UID, A::GID, A::ATFLAGS, A::SKIP}},
 #endif /* __NR_fchownat */
 #ifdef __NR_readlinkat
 	{__NR_readlinkat, "readlinkat", "readlinkat", SyscallCategory::FS,
@@ -240,7 +241,7 @@ static constexpr SyscallDef kTracedSyscalls[] = {
 #endif /* __NR_unlinkat */
 #ifdef __NR_execveat
 	{__NR_execveat, "execveat", "execveat", SyscallCategory::FS,
-	    {A::DIRFD, A::PATH, A::ARGV, A::ENVP, A::SKIP, A::SKIP}},
+	    {A::DIRFD, A::PATH, A::ARGV, A::ENVP, A::ATFLAGS, A::SKIP}},
 #endif /* __NR_execveat */
 
 	/* FS - two paths */
