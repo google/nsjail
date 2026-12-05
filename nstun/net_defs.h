@@ -47,6 +47,26 @@ inline bool ip6_is_aws_local_service(const uint8_t addr[16]) {
 	return memcmp(addr, prefix, sizeof(prefix)) == 0;
 }
 
+inline bool ip4_is_azure_local_service(uint32_t addr_nbo) {
+	/* Azure WireServer, the VM agent's health/goalstate endpoint. */
+	constexpr uint32_t wireserver = 0xA83F8110U; /* 168.63.129.16 */
+	return ntohl(addr_nbo) == wireserver;
+}
+
+inline bool ip4_is_alibaba_local_service(uint32_t addr_nbo) {
+	/* Alibaba Cloud ECS instance metadata service. */
+	constexpr uint32_t ecs_metadata = 0x646464C8U; /* 100.100.100.200 */
+	return ntohl(addr_nbo) == ecs_metadata;
+}
+
+inline bool ip6_is_gce_local_service(const uint8_t addr[16]) {
+	/* GCE's metadata server address for IPv6-only instances. */
+	constexpr uint8_t gce_metadata[] = {
+	    0xFD, 0x20, 0x00, 0xCE, 0x00, 0x00, 0x00, 0x00,
+	    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x54};
+	return memcmp(addr, gce_metadata, sizeof(gce_metadata)) == 0;
+}
+
 inline bool sockaddr_matches_ip4(const struct sockaddr_storage& peer, uint32_t expected_addr) {
 	if (peer.ss_family != AF_INET) return false;
 	const auto* peer4 = reinterpret_cast<const struct sockaddr_in*>(&peer);
