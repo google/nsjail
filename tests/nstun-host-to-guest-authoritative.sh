@@ -1,13 +1,15 @@
 #!/bin/sh
 set -eu
 
-# Local-only Linux/root integration fixture. The extra loopback address lets us
-# verify that an IPv6 wildcard listener does not widen a ::1-only REDIRECT.
+# Integration fixture for HOST_TO_GUEST selector enforcement. When permitted to
+# configure loopback (e.g. as root), an extra IPv6 address on lo also verifies
+# that an IPv6 wildcard listener does not widen a ::1-only REDIRECT.
 NSJAIL_BIN=${NSJAIL_BIN:-./nsjail}
 CONFIG=${CONFIG:-tests/dns_http_host_to_guest.cfg}
-LOG=${LOG:-${TMPDIR:-/tmp}/nsjail-host-to-guest.log}
 MISMATCH_IP6=${MISMATCH_IP6:-2001:db8::1}
 ADDED_IP6=false
+WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/nsjail-host-to-guest.XXXXXX")
+LOG=${LOG:-$WORKDIR/nsjail.log}
 
 cleanup() {
 	set +e
@@ -18,19 +20,30 @@ cleanup() {
 	if [ "$ADDED_IP6" = true ]; then
 		ip -6 addr del "$MISMATCH_IP6/128" dev lo 2>/dev/null
 	fi
+	rm -rf "$WORKDIR"
 }
 trap cleanup EXIT INT TERM
 
-if ! ip -6 addr show dev lo | grep -Fq "$MISMATCH_IP6/128"; then
-	ip -6 addr add "$MISMATCH_IP6/128" dev lo
-	ADDED_IP6=true
+mkdir -p "$WORKDIR/tests"
+cp tests/nstun_host_to_guest_server.py "$WORKDIR/tests/nstun_host_to_guest_server.py"
+chmod 0755 "$WORKDIR" "$WORKDIR/tests"
+chmod 0644 "$WORKDIR/tests/nstun_host_to_guest_server.py"
+
+MISMATCH_IP6_ARG=""
+if command -v ip >/dev/null 2>&1; then
+	if ip -6 addr show dev lo 2>/dev/null | grep -Fq "$MISMATCH_IP6/128"; then
+		MISMATCH_IP6_ARG="$MISMATCH_IP6"
+	elif ip -6 addr add "$MISMATCH_IP6/128" dev lo 2>/dev/null; then
+		ADDED_IP6=true
+		MISMATCH_IP6_ARG="$MISMATCH_IP6"
+	fi
 fi
 
 : >"$LOG"
-"$NSJAIL_BIN" --config "$CONFIG" --cwd "$(pwd)" -q -t 15 >"$LOG" 2>&1 &
+"$NSJAIL_BIN" --config "$CONFIG" --cwd "$WORKDIR" -q -t 15 >"$LOG" 2>&1 &
 NSJAIL_PID=$!
 
-python3 - "$MISMATCH_IP6" <<'PY'
+python3 - "$MISMATCH_IP6_ARG" <<'PY'
 import socket
 import sys
 import time
@@ -90,11 +103,13 @@ expect_http(socket.AF_INET6, "::1", 8080)
 expect_http(socket.AF_INET, "127.0.0.1", 8081)
 expect_no_http(socket.AF_INET, "127.0.0.2", 8081)
 expect_http(socket.AF_INET6, "::1", 8081)
-expect_no_http(socket.AF_INET6, mismatch_ip6, 8081)
+if mismatch_ip6:
+    expect_no_http(socket.AF_INET6, mismatch_ip6, 8081)
 send_udp(socket.AF_INET, "127.0.0.1", 53536, b"udp4-owner-match")
 send_udp(socket.AF_INET, "127.0.0.2", 53536, b"udp4-owner-mismatch")
 send_udp(socket.AF_INET6, "::1", 53536, b"udp6-owner-match")
-send_udp(socket.AF_INET6, mismatch_ip6, 53536, b"udp6-owner-mismatch")
+if mismatch_ip6:
+    send_udp(socket.AF_INET6, mismatch_ip6, 53536, b"udp6-owner-mismatch")
 PY
 
 for marker in udp4-owner-match udp6-owner-match; do
