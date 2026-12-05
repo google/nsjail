@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "byte_reader.h"
 #include "core.h"
 #include "flow_limit.h"
 #include "logs.h"
@@ -152,27 +153,27 @@ void send_icmp6_error(
 }
 
 void handle_icmp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(icmp6_hdr)) {
+	ByteReader reader(payload);
+	icmp6_hdr icmp = {};
+	if (!reader.peek_struct(&icmp)) {
 		return;
 	}
 
-	const icmp6_hdr* icmp = reinterpret_cast<const icmp6_hdr*>(payload.data());
-
 	/* Validate ICMPv6 checksum (mandatory per RFC 4443) */
 	pseudo_hdr6 phdr = {};
-	phdr.len = htonl(payload.size());
+	phdr.len = htonl(reader.remaining());
 	phdr.next_header = IPPROTO_ICMPV6;
 	memcpy(phdr.saddr, ip->saddr, sizeof(phdr.saddr));
 	memcpy(phdr.daddr, ip->daddr, sizeof(phdr.daddr));
 	uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-	csum = compute_checksum_part(payload.data(), payload.size(), csum);
+	csum = compute_checksum_part(reader.data(), reader.remaining(), csum);
 	if (finalize_checksum(csum) != 0) {
 		LOG_D("ICMPv6 checksum invalid, dropping");
 		return;
 	}
 
 	/* ICMPv6 Echo Request is Type 128 */
-	if (icmp->type == ICMP6_ECHO_REQUEST && icmp->code == 0) {
+	if (icmp.type == ICMP6_ECHO_REQUEST && icmp.code == 0) {
 		RuleResult rule = evaluate_rules6(
 		    ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_ICMP, ip->saddr, ip->daddr, 0, 0);
 
@@ -194,16 +195,17 @@ void handle_icmp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payl
 		if (memcmp(ip->daddr, ctx->host_ip6, IPV6_ADDR_LEN) == 0 &&
 		    rule.action != NSTUN_ACTION_REDIRECT) {
 			/* Construct reply (Type 129, Code 0) */
-			const uint8_t* icmp_payload = payload.data() + sizeof(icmp6_hdr);
-			size_t icmp_payload_len = payload.size() - sizeof(icmp6_hdr);
-			icmp_send_packet6(ctx, ip->daddr, ip->saddr, ICMP6_ECHO_REPLY, 0, icmp->id,
-			    icmp->seq, icmp_payload, icmp_payload_len);
+			if (!reader.skip(sizeof(icmp6_hdr))) {
+				return;
+			}
+			icmp_send_packet6(ctx, ip->daddr, ip->saddr, ICMP6_ECHO_REPLY, 0, icmp.id,
+			    icmp.seq, reader.data(), reader.remaining());
 		} else {
 			/* Attempt to proxy ICMP using unprivileged socket */
 			IcmpFlowKey6 key6 = {};
 			memcpy(key6.saddr6, ip->saddr, sizeof(key6.saddr6));
 			memcpy(key6.daddr6, ip->daddr, sizeof(key6.daddr6));
-			key6.id = icmp->id;
+			key6.id = icmp.id;
 
 			IcmpFlow* flow = nullptr;
 			auto it = ctx->ipv6_icmp_flows_by_key.find(key6);
@@ -287,20 +289,20 @@ void handle_icmp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payl
 }
 
 void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(icmp4_hdr)) {
+	ByteReader reader(payload);
+	icmp4_hdr icmp = {};
+	if (!reader.peek_struct(&icmp)) {
 		return;
 	}
 
-	const icmp4_hdr* icmp = reinterpret_cast<const icmp4_hdr*>(payload.data());
-
 	/* Validate ICMP checksum */
-	if (compute_checksum(payload.data(), payload.size()) != 0) {
+	if (compute_checksum(reader.data(), reader.remaining()) != 0) {
 		LOG_D("Invalid ICMP checksum, dropping");
 		return;
 	}
 
 	/* We only handle Echo Request (Type 8, Code 0) */
-	if (icmp->type == ICMP_ECHO && icmp->code == 0) {
+	if (icmp.type == ICMP_ECHO && icmp.code == 0) {
 		RuleResult rule = evaluate_rules4(
 		    ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_ICMP, ip->saddr, ip->daddr, 0, 0);
 
@@ -320,13 +322,14 @@ void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payl
 
 		if (ip->daddr == ctx->host_ip4 && rule.action != NSTUN_ACTION_REDIRECT) {
 			/* Construct reply (Type 0, Code 0) */
-			const uint8_t* icmp_payload = payload.data() + sizeof(icmp4_hdr);
-			size_t icmp_payload_len = payload.size() - sizeof(icmp4_hdr);
-			icmp_send_packet4(ctx, ip->daddr, ip->saddr, ICMP_ECHOREPLY, 0, icmp->id,
-			    icmp->seq, icmp_payload, icmp_payload_len);
+			if (!reader.skip(sizeof(icmp4_hdr))) {
+				return;
+			}
+			icmp_send_packet4(ctx, ip->daddr, ip->saddr, ICMP_ECHOREPLY, 0, icmp.id,
+			    icmp.seq, reader.data(), reader.remaining());
 		} else {
 			/* Attempt to proxy ICMP using unprivileged socket */
-			IcmpFlowKey4 key4 = {ip->saddr, ip->daddr, icmp->id};
+			IcmpFlowKey4 key4 = {ip->saddr, ip->daddr, icmp.id};
 			IcmpFlow* flow = nullptr;
 			auto it = ctx->ipv4_icmp_flows_by_key.find(key4);
 
@@ -457,12 +460,10 @@ static void handle_host_icmp(Context* ctx, IcmpFlow* flow) {
 			continue;
 		}
 
+		ByteReader reader(std::span<const uint8_t>(data_ptr, recv_len));
 		if (flow->is_ipv6) {
-			if ((size_t)recv_len >= sizeof(icmp6_hdr)) {
-				icmp6_hdr* r_icmp6 = reinterpret_cast<icmp6_hdr*>(data_ptr);
-				const uint8_t* icmp_payload = data_ptr + sizeof(icmp6_hdr);
-				size_t icmp_payload_len = recv_len - sizeof(icmp6_hdr);
-
+			icmp6_hdr r_icmp6 = {};
+			if (reader.read_struct(&r_icmp6)) {
 				uint8_t saddr6[IPV6_ADDR_LEN];
 				if (flow->is_redirected) {
 					memcpy(saddr6, flow->orig_dest_ip6, sizeof(saddr6));
@@ -473,9 +474,9 @@ static void handle_host_icmp(Context* ctx, IcmpFlow* flow) {
 					memcpy(saddr6, &src6->sin6_addr, sizeof(saddr6));
 				}
 
-				icmp_send_packet6(ctx, saddr6, flow->key6.saddr6, r_icmp6->type,
-				    r_icmp6->code, flow->key6.id, r_icmp6->seq, icmp_payload,
-				    icmp_payload_len);
+				icmp_send_packet6(ctx, saddr6, flow->key6.saddr6, r_icmp6.type,
+				    r_icmp6.code, flow->key6.id, r_icmp6.seq, reader.data(),
+				    reader.remaining());
 			}
 		} else {
 			struct sockaddr_in* src_addr =
@@ -484,13 +485,10 @@ static void handle_host_icmp(Context* ctx, IcmpFlow* flow) {
 			    flow->is_redirected ? flow->orig_dest_ip4 : src_addr->sin_addr.s_addr;
 			uint32_t daddr = flow->key4.saddr4;
 
-			if ((size_t)recv_len >= sizeof(icmp4_hdr)) {
-				icmp4_hdr* r_icmp = reinterpret_cast<icmp4_hdr*>(data_ptr);
-				const uint8_t* icmp_payload = data_ptr + sizeof(icmp4_hdr);
-				size_t icmp_payload_len = recv_len - sizeof(icmp4_hdr);
-
-				icmp_send_packet4(ctx, saddr, daddr, r_icmp->type, r_icmp->code,
-				    flow->key4.id, r_icmp->seq, icmp_payload, icmp_payload_len);
+			icmp4_hdr r_icmp = {};
+			if (reader.read_struct(&r_icmp)) {
+				icmp_send_packet4(ctx, saddr, daddr, r_icmp.type, r_icmp.code,
+				    flow->key4.id, r_icmp.seq, reader.data(), reader.remaining());
 			}
 		}
 	}
