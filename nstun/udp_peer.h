@@ -7,6 +7,7 @@
 
 #include <span>
 
+#include "byte_reader.h"
 #include "core.h"
 #include "encap.h"
 
@@ -63,27 +64,26 @@ template <typename FlowT>
 inline bool socks5_udp_unwrap_for_flow(
     const FlowT& flow, std::span<const uint8_t> datagram, std::span<const uint8_t>* payload_out) {
 	if (!payload_out) return false;
+	ByteReader reader(datagram);
 	if (flow.is_ipv6) {
-		if (datagram.size() < sizeof(socks5_udp_hdr6)) return false;
-		socks5_udp_hdr6 hdr;
-		memcpy(&hdr, datagram.data(), sizeof(hdr));
+		socks5_udp_hdr6 hdr = {};
+		if (!reader.read_struct(&hdr)) return false;
 		if (hdr.rsv != 0 || hdr.frag != 0 || hdr.atyp != SOCKS5_ATYP_IPV6) return false;
 		if (memcmp(hdr.dst_ip6, flow.orig_dest_ip6, IPV6_ADDR_LEN) != 0 ||
 		    hdr.dst_port != htons(flow.orig_dest_port)) {
 			return false;
 		}
-		*payload_out = datagram.subspan(sizeof(socks5_udp_hdr6));
+		*payload_out = reader.rest();
 		return true;
 	}
 
-	if (datagram.size() < sizeof(socks5_udp_hdr)) return false;
-	socks5_udp_hdr hdr;
-	memcpy(&hdr, datagram.data(), sizeof(hdr));
+	socks5_udp_hdr hdr = {};
+	if (!reader.read_struct(&hdr)) return false;
 	if (hdr.rsv != 0 || hdr.frag != 0 || hdr.atyp != SOCKS5_ATYP_IPV4) return false;
 	if (hdr.dst_ip4 != flow.orig_dest_ip4 || hdr.dst_port != htons(flow.orig_dest_port)) {
 		return false;
 	}
-	*payload_out = datagram.subspan(sizeof(socks5_udp_hdr));
+	*payload_out = reader.rest();
 	return true;
 }
 

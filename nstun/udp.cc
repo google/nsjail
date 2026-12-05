@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "byte_reader.h"
 #include "core.h"
 #include "encap.h"
 #include "flow_limit.h"
@@ -383,30 +384,37 @@ static void handle_host_udp_control(Context* ctx, UdpFlow* flow, uint32_t events
 }
 
 void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(udp_hdr)) {
+	ByteReader reader(payload);
+	udp_hdr udp = {};
+	if (!reader.peek_struct(&udp)) {
 		return;
 	}
 
-	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(payload.data());
-	uint16_t guest_port = ntohs(udp->source);
-	uint16_t dest_port = ntohs(udp->dest);
+	uint16_t udp_len = ntohs(udp.len);
+	if (udp_len < sizeof(udp_hdr) || !reader.truncate(udp_len)) {
+		LOG_D("Invalid IPv4 UDP length: %u (available=%zu)", udp_len, reader.remaining());
+		return;
+	}
+
+	uint16_t guest_port = ntohs(udp.source);
+	uint16_t dest_port = ntohs(udp.dest);
 
 	/* Validate UDP checksum (optional for IPv4 when field is 0) */
-	if (udp->check != 0) {
+	if (udp.check != 0) {
 		pseudo_hdr4 phdr = {.saddr = ip->saddr,
 		    .daddr = ip->daddr,
 		    .zero = 0,
 		    .protocol = IPPROTO_UDP,
-		    .len = htons(payload.size())};
+		    .len = htons(reader.remaining())};
 		uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-		csum = compute_checksum_part(payload.data(), payload.size(), csum);
+		csum = compute_checksum_part(reader.data(), reader.remaining(), csum);
 		if (finalize_checksum(csum) != 0) {
 			LOG_D("Invalid IPv4 UDP checksum, dropping");
 			return;
 		}
 	}
 
-	FlowKey4 key4 = {ip->saddr, ip->daddr, udp->source, udp->dest};
+	FlowKey4 key4 = {ip->saddr, ip->daddr, udp.source, udp.dest};
 
 	RuleResult rule = evaluate_rules4(ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_UDP, ip->saddr,
 	    ip->daddr, guest_port, dest_port);
@@ -518,7 +526,10 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		}
 	}
 
-	auto data_span = payload.subspan(sizeof(udp_hdr));
+	if (!reader.skip(sizeof(udp_hdr))) {
+		return;
+	}
+	auto data_span = reader.rest();
 	const uint8_t* data = data_span.data();
 	size_t data_len = data_span.size();
 
@@ -881,21 +892,28 @@ static void udp_send_packet6(Context* ctx, const uint8_t* saddr, const uint8_t* 
 }
 
 void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(udp_hdr)) return;
+	ByteReader reader(payload);
+	udp_hdr udp = {};
+	if (!reader.peek_struct(&udp)) return;
 
-	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(payload.data());
-	uint16_t guest_port = ntohs(udp->source);
-	uint16_t dest_port = ntohs(udp->dest);
+	uint16_t udp_len = ntohs(udp.len);
+	if (udp_len < sizeof(udp_hdr) || !reader.truncate(udp_len)) {
+		LOG_D("Invalid IPv6 UDP length: %u (available=%zu)", udp_len, reader.remaining());
+		return;
+	}
+
+	uint16_t guest_port = ntohs(udp.source);
+	uint16_t dest_port = ntohs(udp.dest);
 
 	/* Validate UDP checksum (mandatory for IPv6 per RFC 8200 §8.1) */
 	{
 		pseudo_hdr6 phdr = {};
-		phdr.len = htonl(payload.size());
+		phdr.len = htonl(reader.remaining());
 		phdr.next_header = IPPROTO_UDP;
 		memcpy(phdr.saddr, ip->saddr, sizeof(phdr.saddr));
 		memcpy(phdr.daddr, ip->daddr, sizeof(phdr.daddr));
 		uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-		csum = compute_checksum_part(payload.data(), payload.size(), csum);
+		csum = compute_checksum_part(reader.data(), reader.remaining(), csum);
 		if (finalize_checksum(csum) != 0) {
 			LOG_D("Invalid IPv6 UDP checksum, dropping");
 			return;
@@ -905,8 +923,8 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 	FlowKey6 key6 = {};
 	memcpy(key6.saddr6, ip->saddr, sizeof(key6.saddr6));
 	memcpy(key6.daddr6, ip->daddr, sizeof(key6.daddr6));
-	key6.sport = udp->source;
-	key6.dport = udp->dest;
+	key6.sport = udp.source;
+	key6.dport = udp.dest;
 
 	RuleResult rule = evaluate_rules6(ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_UDP, ip->saddr,
 	    ip->daddr, guest_port, dest_port);
@@ -1018,7 +1036,10 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		}
 	}
 
-	auto data_span = payload.subspan(sizeof(udp_hdr));
+	if (!reader.skip(sizeof(udp_hdr))) {
+		return;
+	}
+	auto data_span = reader.rest();
 	const uint8_t* data = data_span.data();
 	size_t data_len = data_span.size();
 
