@@ -321,6 +321,7 @@ message NsJailConfig {
 		/* Address family: IPV4 (default) or IPV6 */
 		optional IpFamily ip_family = 15 [default = IPV4];
 	}
+	/* Evaluated in the order listed. */
 	repeated TrafficRule traffic_rule = 96;
 
 	message UserNet {
