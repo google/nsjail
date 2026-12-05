@@ -58,20 +58,24 @@ static bool fdIsatty(int fd) {
 
 static void setDupLogFdOr(int fd, int orfd) {
 	int saved_errno = errno;
-	_log_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	_log_fd = TEMP_FAILURE_RETRY(fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
 	if (_log_fd == -1) {
-		_log_fd = fcntl(orfd, F_DUPFD_CLOEXEC, 0);
+		_log_fd = TEMP_FAILURE_RETRY(fcntl(orfd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
 	}
-	if (_log_fd == -1) {
+	if (_log_fd == -1 && errno != EBADF) {
 		_log_fd = orfd;
 	}
-	_log_fd_isatty = fdIsatty(_log_fd);
+	_log_fd_isatty = (_log_fd >= 0) && fdIsatty(_log_fd);
 	errno = saved_errno;
 }
 
 static void updateStderrFdDistinct(void) {
 	if (_log_stderr_fd == -1) {
 		_log_stderr_fd_distinct = false;
+		return;
+	}
+	if (_log_fd == -1) {
+		_log_stderr_fd_distinct = true;
 		return;
 	}
 	struct stat st_log, st_err;
@@ -115,7 +119,8 @@ enum llevel_t getLogLevel(void) {
 bool setLogStderrLevel(enum llevel_t ll) {
 	_log_stderr_level = ll;
 	if (_log_stderr_fd == -1) {
-		_log_stderr_fd = TEMP_FAILURE_RETRY(fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0));
+		_log_stderr_fd =
+		    TEMP_FAILURE_RETRY(fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
 		if (_log_stderr_fd == -1) {
 			if (errno == EBADF) {
 				PLOG_W("stderr is closed, log_stderr_level disabled");
@@ -145,7 +150,7 @@ void logFile(const std::string& log_file, int log_fd) {
 	int newlogfd = -1;
 	if (!log_file.empty()) {
 		newlogfd = TEMP_FAILURE_RETRY(
-		    open(log_file.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+		    open(log_file.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
 			0640));
 		if (newlogfd == -1) {
 			PLOG_W("Couldn't open('%s')", log_file.c_str());
@@ -242,7 +247,7 @@ void logMsg(enum llevel_t ll, const char* fn, int ln, bool perr, const char* fmt
 	}
 	/* End printing logs */
 
-	if (to_main) {
+	if (to_main && _log_fd >= 0) {
 		writeLogMsg(_log_fd, _log_fd_isatty, logLevels[ll].prefix, msg);
 	}
 	if (to_stderr) {
