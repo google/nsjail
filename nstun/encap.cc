@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include "byte_reader.h"
 #include "logs.h"
 #include "net_defs.h"
 
@@ -22,8 +23,10 @@ int send_socks5_greeting(int fd) {
 }
 
 bool parse_socks5_auth_reply(std::span<const uint8_t> data) {
-	if (data.size() < 2) return false;
-	return data[0] == SOCKS5_VERSION && data[1] == SOCKS5_AUTH_NONE;
+	ByteReader reader(data);
+	socks5_auth_reply reply = {};
+	if (!reader.read_struct(&reply)) return false;
+	return reply.ver == SOCKS5_VERSION && reply.method == SOCKS5_AUTH_NONE;
 }
 
 int send_socks5_connect(int fd, const uint8_t* addr, uint16_t port_nbo, bool is_ipv6) {
@@ -74,36 +77,40 @@ int send_socks5_udp_associate(int fd) {
 }
 
 bool parse_socks5_connect_reply(std::span<const uint8_t> data, Socks5Reply* out) {
-	if (out == nullptr || data.size() < 4) return false;
+	if (out == nullptr) return false;
 
-	/* data[0]=ver, data[1]=rep, data[2]=rsv, data[3]=atyp */
-	if (data[0] != SOCKS5_VERSION) return false;
-	if (data[1] != SOCKS5_REP_SUCCESS) return false;
-	if (data[2] != 0x00) return false;
+	ByteReader reader(data);
+	uint8_t ver = 0, rep = 0, rsv = 0, atyp = 0;
+	if (!reader.read_u8(&ver) || !reader.read_u8(&rep) || !reader.read_u8(&rsv) ||
+	    !reader.read_u8(&atyp)) {
+		return false;
+	}
+
+	if (ver != SOCKS5_VERSION) return false;
+	if (rep != SOCKS5_REP_SUCCESS) return false;
+	if (rsv != 0x00) return false;
 
 	Socks5Reply parsed = {};
-	parsed.atyp = data[3];
+	parsed.atyp = atyp;
 
 	if (parsed.atyp == SOCKS5_ATYP_IPV4) {
-		/* Full reply: 4-byte header + 4-byte IPv4 + 2-byte port */
-		if (data.size() < sizeof(socks5_req)) return false;
-		const auto* reply = reinterpret_cast<const socks5_req*>(data.data());
-		memcpy(&parsed.bind_ip4, &reply->dst_ip4, sizeof(reply->dst_ip4));
-		memcpy(&parsed.bind_port, &reply->dst_port, sizeof(reply->dst_port));
+		/* Remaining: 4-byte IPv4 + 2-byte port */
+		if (!reader.read_struct(&parsed.bind_ip4) ||
+		    !reader.read_struct(&parsed.bind_port)) {
+			return false;
+		}
 	} else if (parsed.atyp == SOCKS5_ATYP_IPV6) {
-		/* Full reply: 4-byte header + 16-byte IPv6 + 2-byte port */
-		if (data.size() < sizeof(socks5_req6)) return false;
-		const auto* reply = reinterpret_cast<const socks5_req6*>(data.data());
-		memcpy(&parsed.bind_port, &reply->dst_port, sizeof(reply->dst_port));
+		/* Remaining: 16-byte IPv6 + 2-byte port */
+		if (!reader.skip(IPV6_ADDR_LEN) || !reader.read_struct(&parsed.bind_port)) {
+			return false;
+		}
 	} else if (parsed.atyp == SOCKS5_ATYP_DOMAIN) {
-		/* Full reply: 4-byte header + 1-byte domain_len + domain + 2-byte port */
-		if (data.size() < sizeof(socks5_req_domain)) return false;
-		uint8_t domain_len = data[4];
-		size_t needed =
-		    sizeof(socks5_req_domain) + static_cast<size_t>(domain_len) + sizeof(uint16_t);
-		if (data.size() < needed) return false;
-		memcpy(&parsed.bind_port, data.data() + sizeof(socks5_req_domain) + domain_len,
-		    sizeof(parsed.bind_port));
+		/* Remaining: 1-byte domain_len + domain + 2-byte port */
+		uint8_t domain_len = 0;
+		if (!reader.read_u8(&domain_len) || !reader.skip(domain_len) ||
+		    !reader.read_struct(&parsed.bind_port)) {
+			return false;
+		}
 	} else {
 		return false;
 	}
@@ -150,26 +157,27 @@ bool parse_http_connect_reply(const std::vector<uint8_t>& buf) {
 	 * Validate HTTP/1.0 or HTTP/1.1 version, single space, 3-digit 2xx status
 	 * code, and a valid delimiter if trailing bytes follow. */
 	static constexpr std::string_view HTTP_VERSION_PREFIX = "HTTP/1.";
-	/* Offsets in "HTTP/1.x NNN": H(0)T(1)T(2)P(3)/(4)1(5).(6)x(7) (8)N(9)N(10)N(11) */
-	static constexpr size_t HTTP_MINOR_OFFSET = 7;
-	static constexpr size_t HTTP_SPACE_OFFSET = 8;
-	static constexpr size_t HTTP_STATUS_DIGIT_OFFSET = 9;
-	static constexpr size_t HTTP_RESPONSE_MIN_LEN =
-	    HTTP_STATUS_DIGIT_OFFSET + 3; /* three status-code digits */
+	ByteReader reader(buf);
 
-	if (buf.size() < HTTP_RESPONSE_MIN_LEN) return false;
-	if (memcmp(buf.data(), HTTP_VERSION_PREFIX.data(), HTTP_VERSION_PREFIX.size()) != 0)
+	std::span<const uint8_t> prefix;
+	if (!reader.read_bytes(HTTP_VERSION_PREFIX.size(), &prefix)) return false;
+	if (memcmp(prefix.data(), HTTP_VERSION_PREFIX.data(), HTTP_VERSION_PREFIX.size()) != 0)
 		return false;
-	if (buf[HTTP_MINOR_OFFSET] != '0' && buf[HTTP_MINOR_OFFSET] != '1') return false;
-	if (buf[HTTP_SPACE_OFFSET] != ' ') return false;
+
+	uint8_t minor = 0, space = 0, d0 = 0, d1 = 0, d2 = 0;
+	if (!reader.read_u8(&minor) || !reader.read_u8(&space) || !reader.read_u8(&d0) ||
+	    !reader.read_u8(&d1) || !reader.read_u8(&d2)) {
+		return false;
+	}
+	if (minor != '0' && minor != '1') return false;
+	if (space != ' ') return false;
 	/* Accept any 3-digit 2xx status code */
-	if (buf[HTTP_STATUS_DIGIT_OFFSET] != '2') return false;
-	if (buf[HTTP_STATUS_DIGIT_OFFSET + 1] < '0' || buf[HTTP_STATUS_DIGIT_OFFSET + 1] > '9')
-		return false;
-	if (buf[HTTP_STATUS_DIGIT_OFFSET + 2] < '0' || buf[HTTP_STATUS_DIGIT_OFFSET + 2] > '9')
-		return false;
-	if (buf.size() > HTTP_RESPONSE_MIN_LEN) {
-		uint8_t delim = buf[HTTP_RESPONSE_MIN_LEN];
+	if (d0 != '2') return false;
+	if (d1 < '0' || d1 > '9') return false;
+	if (d2 < '0' || d2 > '9') return false;
+
+	uint8_t delim = 0;
+	if (reader.peek_u8(&delim)) {
 		if (delim != ' ' && delim != '\r' && delim != '\n') return false;
 	}
 	return true;
