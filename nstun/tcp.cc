@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "byte_reader.h"
 #include "encap.h"
 #include "flow_limit.h"
 #include "logs.h"
@@ -401,24 +402,22 @@ static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 		size_t current_len = flow->proxy_rx_buffer.size();
 		size_t expected_len = 4; /* Minimum to find ATYP */
 
-		if (current_len >= 4) {
-			const auto* reply =
-			    reinterpret_cast<const socks5_req*>(flow->proxy_rx_buffer.data());
-			if (reply->atyp == SOCKS5_ATYP_IPV4) {
+		ByteReader reader(flow->proxy_rx_buffer);
+		uint8_t atyp = 0;
+		if (reader.skip(3) && reader.read_u8(&atyp)) {
+			if (atyp == SOCKS5_ATYP_IPV4) {
 				expected_len = sizeof(socks5_req);
-			} else if (reply->atyp == SOCKS5_ATYP_IPV6) {
+			} else if (atyp == SOCKS5_ATYP_IPV6) {
 				expected_len = sizeof(socks5_req6);
-			} else if (reply->atyp == SOCKS5_ATYP_DOMAIN) {
-				if (current_len >= 5) {
-					const auto* dreq =
-					    reinterpret_cast<const socks5_req_domain*>(
-						flow->proxy_rx_buffer.data());
-					expected_len = 5 + dreq->domain_len + 2;
+			} else if (atyp == SOCKS5_ATYP_DOMAIN) {
+				uint8_t domain_len = 0;
+				if (reader.read_u8(&domain_len)) {
+					expected_len = 5 + static_cast<size_t>(domain_len) + 2;
 				} else {
 					expected_len = 5; /* Need 5th byte to know domain length */
 				}
 			} else {
-				LOG_W("Unknown SOCKS5 ATYP: %u", reply->atyp);
+				LOG_W("Unknown SOCKS5 ATYP: %u", atyp);
 				tcp_rst_and_destroy(ctx, flow);
 				return;
 			}
@@ -580,8 +579,8 @@ static const TcpStateHandlers kStateTable[] = {
     [(int)TcpState::CLOSE_WAIT] = {handle_data_transfer_host, handle_data_transfer_guest},
 };
 
-static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
-    std::span<const uint8_t> payload, uint8_t doff) {
+static void tcp_process_data(
+    Context* ctx, TcpFlow* flow, const tcp_hdr* tcp, std::span<const uint8_t> data_span) {
 	uint32_t seq = ntohl(tcp->seq);
 	uint32_t ack = ntohl(tcp->ack_seq);
 
@@ -626,8 +625,8 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 
 	if (flow->state == TcpState::ESTABLISHED || flow->state == TcpState::FIN_WAIT_1 ||
 	    flow->state == TcpState::FIN_WAIT_2 || flow->state == TcpState::CLOSE_WAIT) {
-		const uint8_t* data = payload.data() + doff;
-		size_t data_len = payload.size() - doff;
+		const uint8_t* data = data_span.data();
+		size_t data_len = data_span.size();
 
 		/* Defense-in-depth: cap to MTU to prevent int32_t overflow in seq arithmetic */
 		if (data_len > NSTUN_MTU) {
@@ -816,13 +815,14 @@ static void tcp_do_connect(
 }
 
 void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(tcp_hdr)) {
+	ByteReader reader(payload);
+	tcp_hdr tcp_val = {};
+	if (!reader.peek_struct(&tcp_val)) {
 		return;
 	}
 
-	const tcp_hdr* tcp = reinterpret_cast<const tcp_hdr*>(payload.data());
-	uint8_t doff = tcp_doff(tcp) * 4;
-	if (doff < sizeof(tcp_hdr) || doff > payload.size()) {
+	uint8_t doff = tcp_doff(&tcp_val) * 4;
+	if (doff < sizeof(tcp_hdr) || doff > reader.remaining()) {
 		return;
 	}
 
@@ -831,13 +831,19 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 	    .daddr = ip->daddr,
 	    .zero = 0,
 	    .protocol = IPPROTO_TCP,
-	    .len = htons(payload.size())};
+	    .len = htons(reader.remaining())};
 	uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-	csum = compute_checksum_part(payload.data(), payload.size(), csum);
+	csum = compute_checksum_part(reader.data(), reader.remaining(), csum);
 	if (finalize_checksum(csum) != 0) {
 		LOG_D("Invalid IPv4 TCP checksum, dropping");
 		return;
 	}
+
+	if (!reader.skip(doff)) {
+		return;
+	}
+
+	const tcp_hdr* tcp = &tcp_val;
 
 	FlowKey4 key4 = {ip->saddr, ip->daddr, tcp->source, tcp->dest};
 
@@ -935,7 +941,7 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		return;
 	}
 
-	tcp_process_data(ctx, flow, tcp, payload, doff);
+	tcp_process_data(ctx, flow, tcp, reader.rest());
 }
 
 void handle_host_tcp_connected(Context* ctx, TcpFlow* flow, int fd) {
@@ -1284,23 +1290,28 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 }
 
 void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(tcp_hdr)) return;
-	const tcp_hdr* tcp = reinterpret_cast<const tcp_hdr*>(payload.data());
-	uint8_t doff = tcp_doff(tcp) * 4;
-	if (doff < sizeof(tcp_hdr) || doff > payload.size()) return;
+	ByteReader reader(payload);
+	tcp_hdr tcp_val = {};
+	if (!reader.peek_struct(&tcp_val)) return;
+	uint8_t doff = tcp_doff(&tcp_val) * 4;
+	if (doff < sizeof(tcp_hdr) || doff > reader.remaining()) return;
 
 	/* Validate TCP checksum */
 	pseudo_hdr6 phdr = {};
-	phdr.len = htonl(payload.size());
+	phdr.len = htonl(reader.remaining());
 	phdr.next_header = IPPROTO_TCP;
 	memcpy(phdr.saddr, ip->saddr, sizeof(phdr.saddr));
 	memcpy(phdr.daddr, ip->daddr, sizeof(phdr.daddr));
 	uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-	csum = compute_checksum_part(payload.data(), payload.size(), csum);
+	csum = compute_checksum_part(reader.data(), reader.remaining(), csum);
 	if (finalize_checksum(csum) != 0) {
 		LOG_D("Invalid IPv6 TCP checksum, dropping");
 		return;
 	}
+
+	if (!reader.skip(doff)) return;
+
+	const tcp_hdr* tcp = &tcp_val;
 
 	FlowKey6 key6 = {};
 	memcpy(key6.saddr6, ip->saddr, sizeof(key6.saddr6));
@@ -1410,7 +1421,7 @@ void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		return;
 	}
 
-	return tcp_process_data(ctx, flow, tcp, payload, doff);
+	return tcp_process_data(ctx, flow, tcp, reader.rest());
 }
 
 void TcpFlow::handle_host_event(Context* ctx, int fd, uint32_t events) {
