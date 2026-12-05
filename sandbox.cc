@@ -157,6 +157,10 @@ bool preparePolicy(nsj_t* nsj) {
 	nsj->seccomp_unotify_fprog.len = 0;
 	nsj->seccomp_unotify_fprog.filter = NULL;
 
+	if (nsj->njc.has_seccomp_policy_file() && nsj->njc.seccomp_policy_file().empty()) {
+		LOG_E("seccomp_policy_file is set but empty");
+		return false;
+	}
 	if (nsj->njc.seccomp_policy_file().empty() && nsj->njc.seccomp_string().empty() &&
 	    !nsj->njc.seccomp_unotify()) {
 		return true;

@@ -191,6 +191,7 @@ test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-d
 	# --- Basic sanity tests ---
 	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 -- /bin/true, 0)
 	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 -- /bin/false, 1)
+	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 --seccomp_policy '' -- /bin/true, 255)
 	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 --use_cgroupv2 --cgroupv2_mount tests/cgroupv2 -- /bin/true, 0)
 	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 --use_cgroupv2 --cgroupv2_mount tests/cgroupv2 --cgroup_net_cls_classid 5 -- /bin/true, 255)
 	$(call run_test, strace -f -qq -e inject=setgroups:error=EPERM ./nsjail -q -Mo --disable_clone_newuser --chroot / --user 99999 --group 99999 -- /bin/true, 255)
