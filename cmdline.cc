@@ -535,6 +535,9 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	nsj->proc_path = "/proc";
 	nsj->orig_uid = getuid();
 	nsj->orig_euid = geteuid();
+	if (util::getrlimit(RLIMIT_NOFILE, &nsj->orig_rlimit_nofile) == -1) {
+		PLOG_F("getrlimit(RLIMIT_NOFILE)");
+	}
 	nsj->seccomp_fprog.filter = NULL;
 	nsj->seccomp_fprog.len = 0;
 	nsj->mnt_newapi = false; /* Make more tests before switching it to new or default */
