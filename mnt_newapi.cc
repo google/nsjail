@@ -661,6 +661,18 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	}
 	close(root_mfd);
 
+	/*
+	 * Keep the staging root out of any later recursive bind. Without this, a config
+	 * mount that recursively binds a host directory which happens to be an ancestor
+	 * of destdir (e.g. binding "/tmp" while destdir is "/tmp/nsjail.<uid>.root") would
+	 * clone this tmpfs into the jail before the per-mount restrictions applied in the
+	 * loop below, or the final read-only remount, ever reach it.
+	 */
+	if (mount(nullptr, destdir->c_str(), nullptr, MS_UNBINDABLE, nullptr) == -1) {
+		PLOG_E("mount('%s', MS_UNBINDABLE)", destdir->c_str());
+		return nullptr;
+	}
+
 	int root_fd =
 	    openat(AT_FDCWD, destdir->c_str(), O_RDONLY | O_CLOEXEC | O_PATH | O_DIRECTORY);
 	if (root_fd < 0) {
@@ -672,13 +684,14 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	};
 
 	/*
-	 * A stable handle to the writable staging tmpfs. root_fd is refreshed to the
-	 * (read-only) visible root once a root overmount happens, but dynamic-content
-	 * mounts still need a writable directory to stage their backing file in.
+	 * A writable directory to stage dynamic-content backing files in. This cannot be a
+	 * dup of root_fd: destdir is now MS_UNBINDABLE, and open_tree(OPEN_TREE_CLONE) on
+	 * anything nested inside an unbindable mount fails, including a single file, so
+	 * dynamic content gets its own detached tmpfs instead of sharing destdir's.
 	 */
-	int staging_fd = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+	int staging_fd = createDetachedTmpfs(16 * 1024 * 1024);
 	if (staging_fd < 0) {
-		PLOG_E("fcntl(root_fd, F_DUPFD_CLOEXEC)");
+		LOG_E("Failed to create dynamic-content staging tmpfs");
 		return nullptr;
 	}
 	defer {

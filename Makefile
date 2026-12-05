@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mnt_options_test tests/unotify_syscall_test tests/unotify_stats_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/unotify_syscall_test tests/unotify_stats_test
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -172,6 +172,9 @@ test-mnt-prefix-env: $(BIN)
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
+tests/mount_staging_unbindable_test: tests/mount_staging_unbindable_test.c
+	$(CC) -O2 -Wall -o $@ $<
+
 test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-nstun-tcp-capacity
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
@@ -181,6 +184,7 @@ test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-d
 	$(call run_test, ./tests/nstun_udp_peer_test, 0)
 	$(call run_test, ./tests/nstun_encap_test, 0)
 	$(call run_test, ./tests/mount_source_anchor_test, 0)
+	$(call run_test, ./tests/mount_staging_unbindable_test, 0)
 	$(call run_test, ./tests/mnt_options_test, 0)
 	$(call run_test, ./tests/unotify_syscall_test, 0)
 	$(call run_test, ./tests/unotify_stats_test, 0)
