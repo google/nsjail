@@ -649,6 +649,18 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		return nullptr;
 	}
 
+	/*
+	 * Keep the staging root out of any later recursive bind. Without this, a config
+	 * mount that recursively binds a host directory which happens to be an ancestor
+	 * of destdir (e.g. binding "/tmp" while destdir is "/tmp/nsjail.<uid>.root") would
+	 * clone this tmpfs into the jail before its own ro/nosuid/nodev/noexec flags are
+	 * applied below, leaking a writable copy of the jail root through the bind.
+	 */
+	if (mount(nullptr, destdir->c_str(), nullptr, MS_UNBINDABLE, nullptr) == -1) {
+		PLOG_E("mount('%s', MS_UNBINDABLE)", destdir->c_str());
+		return nullptr;
+	}
+
 	auto tmpdir = mnt::findWorkDir(nsj, "tmp");
 	if (!tmpdir) {
 		return nullptr;
