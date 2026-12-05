@@ -156,7 +156,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
 
-.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-nstun-tcp-capacity
+.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-nstun-tcp-capacity
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -166,10 +166,13 @@ test-newapi-recursive-readonly: $(BIN)
 test-mnt-dst-symlink: $(BIN)
 	@./tests/mnt_dst_symlink_test.sh ./nsjail
 
+test-mnt-prefix-env: $(BIN)
+	@./tests/mnt_prefix_env_test.sh ./nsjail
+
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-nstun-tcp-capacity
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-nstun-tcp-capacity
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_flow_limit_test, 0)

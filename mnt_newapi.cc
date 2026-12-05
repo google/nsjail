@@ -487,7 +487,7 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
 	return true;
 }
 
-static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
+static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	mount_t mpt = {
 	    .mpt = &proto,
 	    .src = "",
@@ -506,7 +506,7 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 			mpt.src = env;
 		} else {
 			LOG_W("Environment variable not set: %s", QC(proto.prefix_src_env()));
-			return mpt;
+			return false;
 		}
 	}
 	mpt.src += proto.src();
@@ -516,16 +516,14 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 			mpt.dst = env;
 		} else {
 			LOG_W("Environment variable not set: %s", QC(proto.prefix_dst_env()));
-			return mpt;
+			return false;
 		}
 	}
 	mpt.dst += proto.dst();
 
 	if (!util::isSafeContainmentPath(mpt.dst)) {
 		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: %s", QC(mpt.dst));
-		/* Keep the unsafe dst so later mount steps fail closed rather than
-		 * treating a cleared path as the jail root. */
-		return mpt;
+		return false;
 	}
 
 	mpt.flags = proto.rw() ? 0 : (uintptr_t)MS_RDONLY;
@@ -580,7 +578,8 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 		mpt.is_dir = true;
 	}
 
-	return mpt;
+	*out = mpt;
+	return true;
 }
 
 bool isAvailable() {
@@ -689,7 +688,15 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	/* Build entire mount tree using fd-relative operations */
 	bool root_overmounted = false;
 	for (const auto& proto : nsj->njc.mount()) {
-		mount_t mpt = prepareMountPoint(proto);
+		mount_t mpt;
+		if (!prepareMountPoint(proto, &mpt)) {
+			if (proto.mandatory()) {
+				LOG_E("Failed to prepare mandatory mount point: %s",
+				    QC(proto.dst()));
+				return nullptr;
+			}
+			continue;
+		}
 
 		if (!mountSinglePointAt(&mpt, root_fd, staging_fd)) {
 			if (mpt.mpt->mandatory()) {
