@@ -66,6 +66,19 @@ int main() {
 	assert(nstun::udp_peer_matches_flow(flow4, peer4("192.0.2.20", 5353)));
 	assert(!nstun::udp_peer_matches_flow(flow4, peer4("203.0.113.10", 53)));
 
+	/* IPv4 partial redirects: IP-only and port-only */
+	flow4.redirect_ip4 = parse_ip4("192.0.2.20");
+	flow4.redirect_port = 0;
+	assert(nstun::udp_peer_matches_flow(flow4, peer4("192.0.2.20", 53)));
+	assert(!nstun::udp_peer_matches_flow(flow4, peer4("203.0.113.10", 53)));
+	assert(!nstun::udp_peer_matches_flow(flow4, peer4("192.0.2.20", 5353)));
+
+	flow4.redirect_ip4 = 0;
+	flow4.redirect_port = 5353;
+	assert(nstun::udp_peer_matches_flow(flow4, peer4("203.0.113.10", 5353)));
+	assert(!nstun::udp_peer_matches_flow(flow4, peer4("203.0.113.10", 53)));
+	assert(!nstun::udp_peer_matches_flow(flow4, peer4("192.0.2.20", 5353)));
+
 	FakeUdpFlow flow6;
 	flow6.is_ipv6 = true;
 	memset(&flow6.key6, 0, sizeof(flow6.key6));
@@ -79,6 +92,18 @@ int main() {
 	flow6.redirect_port = 8443;
 	assert(nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::20", 8443)));
 	assert(!nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::10", 443)));
+
+	/* IPv6 partial redirects: IP-only and port-only */
+	flow6.redirect_port = 0;
+	assert(nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::20", 443)));
+	assert(!nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::10", 443)));
+	assert(!nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::20", 8443)));
+
+	memset(flow6.redirect_ip6, 0, sizeof(flow6.redirect_ip6));
+	flow6.redirect_port = 8443;
+	assert(nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::10", 8443)));
+	assert(!nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::10", 443)));
+	assert(!nstun::udp_peer_matches_flow(flow6, peer6("2001:db8::20", 8443)));
 
 	FakeUdpFlow socks;
 	socks.use_socks5 = true;

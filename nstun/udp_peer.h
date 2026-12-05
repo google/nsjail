@@ -33,10 +33,10 @@ inline bool udp_peer_matches_flow(const FlowT& flow, const struct sockaddr_stora
 					break;
 				}
 			}
-			/* Current REDIRECT forwarding changes the peer only when both
-			 * target components are present. */
-			if (has_redirect_ip && flow.redirect_port != 0) {
+			if (has_redirect_ip) {
 				expected_ip = flow.redirect_ip6;
+			}
+			if (flow.redirect_port != 0) {
 				expected_port = htons(flow.redirect_port);
 			}
 		}
@@ -48,9 +48,13 @@ inline bool udp_peer_matches_flow(const FlowT& flow, const struct sockaddr_stora
 	const auto* peer4 = reinterpret_cast<const struct sockaddr_in*>(&peer);
 	uint32_t expected_ip = flow.key4.daddr4;
 	uint16_t expected_port = flow.key4.dport;
-	if (flow.is_redirected && flow.redirect_ip4 != 0 && flow.redirect_port != 0) {
-		expected_ip = flow.redirect_ip4;
-		expected_port = htons(flow.redirect_port);
+	if (flow.is_redirected) {
+		if (flow.redirect_ip4 != 0) {
+			expected_ip = flow.redirect_ip4;
+		}
+		if (flow.redirect_port != 0) {
+			expected_port = htons(flow.redirect_port);
+		}
 	}
 	return peer4->sin_addr.s_addr == expected_ip && peer4->sin_port == expected_port;
 }
