@@ -241,7 +241,11 @@ bool initNs(nsj_t* nsj) {
 	 * only, so don't panic() if it fails
 	 */
 	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0UL, 0UL, 0UL) == -1) {
-		PLOG_W("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)");
+		if (errno != EINVAL) {
+			PLOG_W("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)");
+			return false;
+		}
+		PLOG_D("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) unsupported");
 	}
 
 	if (nsj->njc.keep_caps()) {
@@ -279,18 +283,24 @@ bool initNs(nsj_t* nsj) {
 	 */
 	dbgmsg.clear();
 	if (getEffective(cap_data, CAP_SETPCAP)) {
-		for (const auto& i : capNames) {
-			if (getInheritable(cap_data, i.val)) {
+		for (unsigned int cap = 0;; cap++) {
+			int ret = prctl(PR_CAPBSET_READ, (unsigned long)cap, 0UL, 0UL, 0UL);
+			if (ret == -1) {
+				if (errno == EINVAL) {
+					break;
+				}
+				PLOG_W("prctl(PR_CAPBSET_READ, %s)", capToStr(cap).c_str());
+				return false;
+			}
+			if (getInheritable(cap_data, cap)) {
 				continue;
 			}
-			if (prctl(PR_CAPBSET_READ, (unsigned long)i.val, 0UL, 0UL, 0UL) == -1 &&
-			    errno == EINVAL) {
-				LOG_D("Skipping unsupported capability: %s", i.name);
+			if (ret == 0) {
 				continue;
 			}
-			dbgmsg.append(" ").append(i.name);
-			if (prctl(PR_CAPBSET_DROP, (unsigned long)i.val, 0UL, 0UL, 0UL) == -1) {
-				PLOG_W("prctl(PR_CAPBSET_DROP, %s)", i.name);
+			dbgmsg.append(" ").append(capToStr(cap));
+			if (prctl(PR_CAPBSET_DROP, (unsigned long)cap, 0UL, 0UL, 0UL) == -1) {
+				PLOG_W("prctl(PR_CAPBSET_DROP, %s)", capToStr(cap).c_str());
 				return false;
 			}
 		}
