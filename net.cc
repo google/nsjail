@@ -111,13 +111,16 @@ static int getPastaFd() {
 	}
 	if (fchmod(fd, 0555) == -1) {
 		PLOG_W("fchmod(fd=%d, 0555)", fd);
+		close(fd);
+		return -1;
 	}
-	if (fcntl(fd, F_ADD_SEALS,
-		F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) ==
-	    -1) {
-		PLOG_W("fcntl(fd=%d F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | "
-		       "F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)",
-		    fd);
+	const int base_seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+	if (fcntl(fd, F_ADD_SEALS, base_seals | F_SEAL_FUTURE_WRITE) == -1) {
+		if (errno != EINVAL || fcntl(fd, F_ADD_SEALS, base_seals) == -1) {
+			PLOG_W("fcntl(fd=%d, F_ADD_SEALS) failed", fd);
+			close(fd);
+			return -1;
+		}
 	}
 	return fd;
 }
