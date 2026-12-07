@@ -67,6 +67,34 @@ static bool createCgroup(const std::string& cgroup_path, pid_t pid) {
 	return true;
 }
 
+/*
+ * NSJAIL.<pid> can be left over from an earlier jail with the same PID: rmdir() in
+ * finishFromParent() fails while processes that jail left behind (e.g. daemonized ones, with
+ * clone_newpid disabled) are still in it. Replace an empty leftover, which may still carry the
+ * earlier jail's limits, and refuse to put the jail into one that holds processes, which the
+ * kernel reports by failing rmdir().
+ */
+static bool createFreshCgroup(const std::string& cgroup_path, pid_t pid) {
+	LOG_D("Create '%s' for pid=%d", cgroup_path.c_str(), (int)pid);
+	if (mkdir(cgroup_path.c_str(), 0700) == 0) {
+		return true;
+	}
+	if (errno != EEXIST) {
+		PLOG_W("mkdir('%s', 0700) failed", cgroup_path.c_str());
+		return false;
+	}
+	if (rmdir(cgroup_path.c_str()) == -1 && errno != ENOENT) {
+		PLOG_E("'%s' is left over from an earlier jail, refusing to reuse it",
+		    cgroup_path.c_str());
+		return false;
+	}
+	if (mkdir(cgroup_path.c_str(), 0700) == -1) {
+		PLOG_W("mkdir('%s', 0700) failed", cgroup_path.c_str());
+		return false;
+	}
+	return true;
+}
+
 static bool moveSelfIntoChildCgroup(nsj_t* nsj) {
 	/*
 	 * Move ourselves into another group to avoid the 'No internal processes' rule
@@ -203,7 +231,7 @@ bool detectCgroupv2(nsj_t* nsj) {
 	return true;
 }
 
-static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
+static bool initNsFromParentMem(nsj_t* nsj, const std::string& cgroup_path) {
 	size_t mem_max = nsj->njc.cgroup_mem_max();
 	if (mem_max == (size_t)0 && nsj->njc.cgroup_mem_memsw_max() > (size_t)0) {
 		/*
@@ -225,10 +253,6 @@ static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
 		return true;
 	}
 
-	std::string cgroup_path = getCgroupPath(nsj, pid);
-	RETURN_ON_FAILURE(createCgroup(cgroup_path, pid));
-	RETURN_ON_FAILURE(addPidToProcList(cgroup_path, pid));
-
 	if (mem_max > (size_t)0) {
 		RETURN_ON_FAILURE(
 		    writeToCgroup(cgroup_path, "memory.max", std::to_string(mem_max)));
@@ -242,24 +266,17 @@ static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
 	return true;
 }
 
-static bool initNsFromParentPids(nsj_t* nsj, pid_t pid) {
+static bool initNsFromParentPids(nsj_t* nsj, const std::string& cgroup_path) {
 	if (nsj->njc.cgroup_pids_max() == 0U) {
 		return true;
 	}
-	std::string cgroup_path = getCgroupPath(nsj, pid);
-	RETURN_ON_FAILURE(createCgroup(cgroup_path, pid));
-	RETURN_ON_FAILURE(addPidToProcList(cgroup_path, pid));
 	return writeToCgroup(cgroup_path, "pids.max", std::to_string(nsj->njc.cgroup_pids_max()));
 }
 
-static bool initNsFromParentCpu(nsj_t* nsj, pid_t pid) {
+static bool initNsFromParentCpu(nsj_t* nsj, const std::string& cgroup_path) {
 	if (nsj->njc.cgroup_cpu_ms_per_sec() == 0U) {
 		return true;
 	}
-
-	std::string cgroup_path = getCgroupPath(nsj, pid);
-	RETURN_ON_FAILURE(createCgroup(cgroup_path, pid));
-	RETURN_ON_FAILURE(addPidToProcList(cgroup_path, pid));
 
 	/*
 	 * The maximum bandwidth limit in the format: `$MAX $PERIOD`.
@@ -272,9 +289,16 @@ static bool initNsFromParentCpu(nsj_t* nsj, pid_t pid) {
 }
 
 bool initNsFromParent(nsj_t* nsj, pid_t pid) {
-	RETURN_ON_FAILURE(initNsFromParentMem(nsj, pid));
-	RETURN_ON_FAILURE(initNsFromParentPids(nsj, pid));
-	return initNsFromParentCpu(nsj, pid);
+	if (!needMemoryController(nsj) && !needPidsController(nsj) && !needCpuController(nsj)) {
+		return true;
+	}
+	/* All controllers share one cgroup: create it and add the jail to it once. */
+	std::string cgroup_path = getCgroupPath(nsj, pid);
+	RETURN_ON_FAILURE(createFreshCgroup(cgroup_path, pid));
+	RETURN_ON_FAILURE(addPidToProcList(cgroup_path, pid));
+	RETURN_ON_FAILURE(initNsFromParentMem(nsj, cgroup_path));
+	RETURN_ON_FAILURE(initNsFromParentPids(nsj, cgroup_path));
+	return initNsFromParentCpu(nsj, cgroup_path);
 }
 
 void finishFromParent(nsj_t* nsj, pid_t pid) {
