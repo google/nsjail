@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/unotify_syscall_test tests/unotify_stats_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/unotify_syscall_test tests/unotify_stats_test tests/cgroup_reuse_test
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -188,6 +188,7 @@ test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-d
 	$(call run_test, ./tests/mnt_options_test, 0)
 	$(call run_test, ./tests/unotify_syscall_test, 0)
 	$(call run_test, ./tests/unotify_stats_test, 0)
+	$(call run_test, ./tests/cgroup_reuse_test, 0)
 	# --- Basic sanity tests ---
 	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 -- /bin/true, 0)
 	$(call run_test, ./nsjail -q -Mo --chroot / --user 99999 --group 99999 -- /bin/false, 1)
@@ -348,6 +349,9 @@ tests/unotify_syscall_test: tests/unotify_syscall_test.cc unotify/syscall.cc uno
 
 tests/unotify_stats_test: tests/unotify_stats_test.cc unotify/stats.cc unotify/stats.h unotify/record.h logs.cc util.cc $(SRCS_PB_CXX) $(SRCS_PB_H)
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/unotify_stats_test.cc unotify/stats.cc logs.cc util.cc $(SRCS_PB_CXX) -o $@ $(LDFLAGS)
+
+tests/cgroup_reuse_test: tests/cgroup_reuse_test.cc cgroup.cc cgroup.h cgroup2.cc cgroup2.h logs.cc util.cc $(SRCS_PB_CXX) $(SRCS_PB_H)
+	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/cgroup_reuse_test.cc cgroup.cc cgroup2.cc logs.cc util.cc $(SRCS_PB_CXX) -o $@ $(LDFLAGS)
 
 tests/nstun_encap_test: tests/nstun_encap_test.cc nstun/encap.cc nstun/encap.h nstun/net_defs.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/nstun_encap_test.cc nstun/encap.cc -o $@
