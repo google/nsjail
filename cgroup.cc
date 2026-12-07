@@ -49,9 +49,48 @@ static bool needMemoryCgroup(nsj_t* nsj) {
 	return nsj->njc.cgroup_mem_max() != (size_t)0 || getMemSwMax(nsj) != (size_t)0;
 }
 
+/* Returns true if the cgroup's task list holds pid. */
+static bool cgroupHasPid(const std::string& cgroup_path, pid_t pid) {
+	std::string tasks;
+	if (!util::readFromFileToStr((cgroup_path + "/tasks").c_str(), &tasks)) {
+		return false;
+	}
+	std::istringstream ss(tasks);
+	pid_t p;
+	while (ss >> p) {
+		if (p == pid) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool createCgroup(const std::string& cgroup_path, pid_t pid) {
 	LOG_D("Create %s for pid=%d", QC(cgroup_path), (int)pid);
-	if (mkdir(cgroup_path.c_str(), 0700) == -1 && errno != EEXIST) {
+	if (mkdir(cgroup_path.c_str(), 0700) == 0) {
+		return true;
+	}
+	if (errno != EEXIST) {
+		PLOG_W("mkdir(%s, 0700) failed", QC(cgroup_path));
+		return false;
+	}
+	/* Created already by another controller of this jail in the same hierarchy. */
+	if (cgroupHasPid(cgroup_path, pid)) {
+		return true;
+	}
+	/*
+	 * Otherwise it is left over from an earlier jail with the same PID: rmdir() in
+	 * finishFromParent() fails while processes that jail left behind (e.g. daemonized ones,
+	 * with clone_newpid disabled) are still in it. Replace an empty leftover, which may still
+	 * carry the earlier jail's limits, and refuse to put the jail into one that holds
+	 * processes, which the kernel reports by failing rmdir().
+	 */
+	if (rmdir(cgroup_path.c_str()) == -1 && errno != ENOENT) {
+		PLOG_E(
+		    "%s is left over from an earlier jail, refusing to reuse it", QC(cgroup_path));
+		return false;
+	}
+	if (mkdir(cgroup_path.c_str(), 0700) == -1) {
 		PLOG_W("mkdir(%s, 0700) failed", QC(cgroup_path));
 		return false;
 	}
