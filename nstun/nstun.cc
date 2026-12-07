@@ -356,11 +356,17 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 						PLOG_W("setsockopt(TCP_NODELAY)");
 					}
 				}
-				if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) ==
-				    -1) {
-					PLOG_E("setsockopt(SO_REUSEADDR)");
-					close(fd);
-					return cleanup_and_fail();
+				/* Only set SO_REUSEADDR on TCP listeners. UDP has no
+				 * TIME_WAIT state, so for UDP the option only lets a
+				 * second jail bind the same tuple and steal the first
+				 * jail's datagrams. */
+				if (nr.proto == NSTUN_PROTO_TCP) {
+					if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt,
+						sizeof(opt)) == -1) {
+						PLOG_E("setsockopt(SO_REUSEADDR)");
+						close(fd);
+						return cleanup_and_fail();
+					}
 				}
 
 				if (nr.proto == NSTUN_PROTO_UDP) {
@@ -476,11 +482,17 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 						PLOG_W("setsockopt(TCP_NODELAY)");
 					}
 				}
-				if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) ==
-				    -1) {
-					PLOG_E("setsockopt(SO_REUSEADDR)");
-					close(fd);
-					return cleanup_and_fail();
+				/* Only set SO_REUSEADDR on TCP listeners. UDP has no
+				 * TIME_WAIT state, so for UDP the option only lets a
+				 * second jail bind the same tuple and steal the first
+				 * jail's datagrams. */
+				if (nr.proto == NSTUN_PROTO_TCP) {
+					if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt,
+						sizeof(opt)) == -1) {
+						PLOG_E("setsockopt(SO_REUSEADDR)");
+						close(fd);
+						return cleanup_and_fail();
+					}
 				}
 				if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) ==
 				    -1) {
