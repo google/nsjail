@@ -480,11 +480,11 @@ static bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
 	if (nsj->njc.use_cgroupv2()) {
 		if (!cgroup2::initNsFromParent(nsj, pid)) {
 			LOG_E("Couldn't initialize cgroup 2 user namespace for pid=%d", pid);
-			exit(0xff);
+			return false;
 		}
 	} else if (!cgroup::initNsFromParent(nsj, pid)) {
 		LOG_E("Couldn't initialize cgroup user namespace for pid=%d", pid);
-		exit(0xff);
+		return false;
 	}
 
 	if (!user::initNsFromParent(nsj, pid)) {
