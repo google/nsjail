@@ -23,6 +23,7 @@
 
 #include <ctype.h>
 #include <fcntl.h>
+#include <google/protobuf/io/tokenizer.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/util/json_util.h>
@@ -32,8 +33,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#include <list>
 #include <limits>
+#include <list>
 #include <string>
 
 #include "caps.h"
@@ -195,6 +196,14 @@ static void flushLog() {
 	error_messages.clear();
 }
 
+#if !NSJAIL_HAS_PROTOBUF_LOG_HANDLER
+class IgnoreTextProtoErrors final : public google::protobuf::io::ErrorCollector {
+       public:
+	void RecordError(int, int, absl::string_view) override {
+	}
+};
+#endif
+
 bool parseFile(nsj_t* nsj, const char* file) {
 	LOG_D("Parsing configuration from %s", QC(file));
 
@@ -216,7 +225,16 @@ bool parseFile(nsj_t* nsj, const char* file) {
 	google::protobuf::SetLogHandler(logHandler);
 #endif /* NSJAIL_HAS_PROTOBUF_LOG_HANDLER */
 	auto json_status = google::protobuf::util::JsonStringToMessage(conf, &json_nsc);
+#if NSJAIL_HAS_PROTOBUF_LOG_HANDLER
 	bool text_parsed = google::protobuf::TextFormat::ParseFromString(conf, &text_nsc);
+#else
+	IgnoreTextProtoErrors ignored_errors;
+	google::protobuf::TextFormat::Parser parser;
+	if (json_status.ok()) {
+		parser.RecordErrorsTo(&ignored_errors);
+	}
+	bool text_parsed = parser.ParseFromString(conf, &text_nsc);
+#endif
 
 	if (json_status.ok() && text_parsed) {
 		LOG_W("Config file %s ambiguously parsed as TextProto and ProtoJSON", QC(file));

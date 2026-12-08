@@ -155,6 +155,11 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --rlimit_cpu 1.5 --help > /dev/null, 255)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
+		@output=$$(./nsjail -C tests/config-valid.json --help 2>&1 >/dev/null); status=$$?; \
+	if [ "$$status" -ne 0 ] || [ -n "$$output" ]; then \
+		printf 'Expected a valid ProtoJSON config to exit silently (exit %s):\n%s\n' "$$status" "$$output" >&2; \
+		exit 1; \
+	fi
 
 .PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-nstun-tcp-capacity
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
