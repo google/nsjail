@@ -85,12 +85,38 @@ def expect_no_http(family, address, port):
         raise AssertionError(f"unexpected TCP payload from {address}:{port}")
 
 
-def send_udp(family, address, port, payload):
+def expect_udp_echo(family, address, port, payload):
     sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.settimeout(0.5)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            sock.sendto(payload, (address, port))
+            try:
+                reply, _ = sock.recvfrom(4096)
+                if reply == payload:
+                    return
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"no UDP echo reply from {address}:{port}")
+            time.sleep(0.05)
+    finally:
+        sock.close()
+
+
+def expect_no_udp_echo(family, address, port, payload):
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.settimeout(0.15)
     try:
         for _ in range(3):
             sock.sendto(payload, (address, port))
-            time.sleep(0.05)
+            try:
+                reply, _ = sock.recvfrom(4096)
+                if reply:
+                    raise AssertionError(f"unexpected UDP reply from {address}:{port}")
+            except socket.timeout:
+                pass
     finally:
         sock.close()
 
@@ -98,6 +124,7 @@ def send_udp(family, address, port, payload):
 # Existing wildcard behavior remains available.
 expect_http(socket.AF_INET, "127.0.0.1", 8080)
 expect_http(socket.AF_INET6, "::1", 8080)
+expect_udp_echo(socket.AF_INET, "127.0.0.1", 53535, b"udp4-wildcard-echo")
 
 # Owner match succeeds despite the preceding broad ALLOW; owner mismatch fails.
 expect_http(socket.AF_INET, "127.0.0.1", 8081)
@@ -105,11 +132,11 @@ expect_no_http(socket.AF_INET, "127.0.0.2", 8081)
 expect_http(socket.AF_INET6, "::1", 8081)
 if mismatch_ip6:
     expect_no_http(socket.AF_INET6, mismatch_ip6, 8081)
-send_udp(socket.AF_INET, "127.0.0.1", 53536, b"udp4-owner-match")
-send_udp(socket.AF_INET, "127.0.0.2", 53536, b"udp4-owner-mismatch")
-send_udp(socket.AF_INET6, "::1", 53536, b"udp6-owner-match")
+expect_udp_echo(socket.AF_INET, "127.0.0.1", 53536, b"udp4-owner-match")
+expect_no_udp_echo(socket.AF_INET, "127.0.0.2", 53536, b"udp4-owner-mismatch")
+expect_udp_echo(socket.AF_INET6, "::1", 53536, b"udp6-owner-match")
 if mismatch_ip6:
-    send_udp(socket.AF_INET6, mismatch_ip6, 53536, b"udp6-owner-mismatch")
+    expect_no_udp_echo(socket.AF_INET6, mismatch_ip6, 53536, b"udp6-owner-mismatch")
 PY
 
 for marker in udp4-owner-match udp6-owner-match; do

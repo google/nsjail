@@ -159,6 +159,50 @@ static bool has_ipv6_loopback() {
 	return ::bind(fd.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0;
 }
 
+static bool probe_free_ipv4_udp_port(uint16_t* out_port) {
+	ScopedFd fd(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+	if (!fd.valid()) {
+		return false;
+	}
+	struct sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = 0;
+	if (::bind(fd.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+		return false;
+	}
+	socklen_t len = sizeof(addr);
+	if (::getsockname(fd.get(), reinterpret_cast<struct sockaddr*>(&addr), &len) != 0) {
+		return false;
+	}
+	*out_port = ntohs(addr.sin_port);
+	return *out_port != 0;
+}
+
+static bool probe_free_ipv6_udp_port(uint16_t* out_port) {
+	ScopedFd fd(::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+	if (!fd.valid()) {
+		return false;
+	}
+	int opt = 1;
+	if (::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) != 0) {
+		return false;
+	}
+	struct sockaddr_in6 addr = {};
+	addr.sin6_family = AF_INET6;
+	addr.sin6_addr = in6addr_loopback;
+	addr.sin6_port = 0;
+	if (::bind(fd.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+		return false;
+	}
+	socklen_t len = sizeof(addr);
+	if (::getsockname(fd.get(), reinterpret_cast<struct sockaddr*>(&addr), &len) != 0) {
+		return false;
+	}
+	*out_port = ntohs(addr.sin6_port);
+	return *out_port != 0;
+}
+
 static bool probe_free_ipv6_loopback_port(uint16_t* out_port) {
 	ScopedFd fd(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
 	if (!fd.valid()) {
@@ -493,6 +537,233 @@ static bool parse_and_verify_ipv6_tcp(
 	out->payload.assign(
 	    reinterpret_cast<const char*>(frame.data() + sizeof(nstun::ip6_hdr) + doff),
 	    payload_len - doff);
+	return true;
+}
+
+static std::vector<uint8_t> build_ipv4_udp_packet(uint32_t src_ip, uint32_t dst_ip,
+    uint16_t src_port, uint16_t dst_port, std::string_view payload) {
+	const size_t udp_len = sizeof(nstun::udp_hdr) + payload.size();
+	const size_t total_len = sizeof(nstun::ip4_hdr) + udp_len;
+	std::vector<uint8_t> pkt(total_len, 0);
+
+	nstun::ip4_hdr ip = {};
+	nstun::ip4_set_ihl_version(&ip, 4, static_cast<uint8_t>(sizeof(nstun::ip4_hdr) / 4));
+	ip.tot_len = htons(static_cast<uint16_t>(total_len));
+	ip.ttl = 64;
+	ip.protocol = IPPROTO_UDP;
+	ip.saddr = src_ip;
+	ip.daddr = dst_ip;
+	ip.check = 0;
+	ip.check = nstun::compute_checksum(&ip, sizeof(ip));
+
+	nstun::udp_hdr udp = {};
+	udp.source = htons(src_port);
+	udp.dest = htons(dst_port);
+	udp.len = htons(static_cast<uint16_t>(udp_len));
+	udp.check = 0;
+
+	nstun::pseudo_hdr4 phdr = {};
+	phdr.saddr = src_ip;
+	phdr.daddr = dst_ip;
+	phdr.zero = 0;
+	phdr.protocol = IPPROTO_UDP;
+	phdr.len = htons(static_cast<uint16_t>(udp_len));
+
+	uint32_t sum = nstun::compute_checksum_part(&phdr, sizeof(phdr), 0);
+	sum = nstun::compute_checksum_part(&udp, sizeof(udp), sum);
+	if (!payload.empty()) {
+		sum = nstun::compute_checksum_part(payload.data(), payload.size(), sum);
+	}
+	udp.check = nstun::finalize_checksum(sum);
+	if (udp.check == 0) {
+		udp.check = 0xFFFF;
+	}
+
+	std::memcpy(pkt.data(), &ip, sizeof(ip));
+	std::memcpy(pkt.data() + sizeof(ip), &udp, sizeof(udp));
+	if (!payload.empty()) {
+		std::memcpy(pkt.data() + sizeof(ip) + sizeof(udp), payload.data(), payload.size());
+	}
+	return pkt;
+}
+
+static std::vector<uint8_t> build_ipv6_udp_packet(const Ipv6Addr& src_ip, const Ipv6Addr& dst_ip,
+    uint16_t src_port, uint16_t dst_port, std::string_view payload) {
+	const size_t udp_len = sizeof(nstun::udp_hdr) + payload.size();
+	const size_t total_len = sizeof(nstun::ip6_hdr) + udp_len;
+	std::vector<uint8_t> pkt(total_len, 0);
+
+	nstun::ip6_hdr ip = {};
+	ip.vtf = htonl(0x60000000U);
+	ip.payload_len = htons(static_cast<uint16_t>(udp_len));
+	ip.next_header = IPPROTO_UDP;
+	ip.hop_limit = 64;
+	std::memcpy(ip.saddr, src_ip.data(), nstun::IPV6_ADDR_LEN);
+	std::memcpy(ip.daddr, dst_ip.data(), nstun::IPV6_ADDR_LEN);
+
+	nstun::udp_hdr udp = {};
+	udp.source = htons(src_port);
+	udp.dest = htons(dst_port);
+	udp.len = htons(static_cast<uint16_t>(udp_len));
+	udp.check = 0;
+
+	nstun::pseudo_hdr6 phdr = {};
+	std::memcpy(phdr.saddr, src_ip.data(), nstun::IPV6_ADDR_LEN);
+	std::memcpy(phdr.daddr, dst_ip.data(), nstun::IPV6_ADDR_LEN);
+	phdr.len = htonl(static_cast<uint32_t>(udp_len));
+	phdr.next_header = IPPROTO_UDP;
+
+	uint32_t sum = nstun::compute_checksum_part(&phdr, sizeof(phdr), 0);
+	sum = nstun::compute_checksum_part(&udp, sizeof(udp), sum);
+	if (!payload.empty()) {
+		sum = nstun::compute_checksum_part(payload.data(), payload.size(), sum);
+	}
+	udp.check = nstun::finalize_checksum(sum);
+	if (udp.check == 0) {
+		udp.check = 0xFFFF;
+	}
+
+	std::memcpy(pkt.data(), &ip, sizeof(ip));
+	std::memcpy(pkt.data() + sizeof(ip), &udp, sizeof(udp));
+	if (!payload.empty()) {
+		std::memcpy(pkt.data() + sizeof(ip) + sizeof(udp), payload.data(), payload.size());
+	}
+	return pkt;
+}
+
+struct ParsedIpv4Udp {
+	uint32_t src_ip = 0;
+	uint32_t dst_ip = 0;
+	uint16_t src_port = 0;
+	uint16_t dst_port = 0;
+	std::string payload;
+};
+
+static bool parse_and_verify_ipv4_udp(
+    const std::vector<uint8_t>& frame, ParsedIpv4Udp* out, std::string* err) {
+	if (frame.size() < sizeof(nstun::ip4_hdr)) {
+		*err = "Frame shorter than IPv4 header";
+		return false;
+	}
+	nstun::ip4_hdr ip = {};
+	std::memcpy(&ip, frame.data(), sizeof(ip));
+	if (nstun::ip4_version(&ip) != 4) {
+		*err = "Unexpected IP version (expected 4)";
+		return false;
+	}
+	const size_t ihl = static_cast<size_t>(nstun::ip4_ihl(&ip)) * 4;
+	if (ihl < sizeof(nstun::ip4_hdr) || ihl > frame.size()) {
+		*err = "Invalid IPv4 IHL";
+		return false;
+	}
+	const size_t tot_len = ntohs(ip.tot_len);
+	if (tot_len < ihl || tot_len > frame.size()) {
+		*err = "Invalid IPv4 tot_len";
+		return false;
+	}
+	if (ip.protocol != IPPROTO_UDP) {
+		*err = "Unexpected IPv4 protocol (expected UDP)";
+		return false;
+	}
+	if (nstun::compute_checksum(frame.data(), ihl) != 0) {
+		*err = "Invalid IPv4 header checksum";
+		return false;
+	}
+
+	const size_t udp_len = tot_len - ihl;
+	if (udp_len < sizeof(nstun::udp_hdr)) {
+		*err = "IPv4 UDP datagram shorter than UDP header";
+		return false;
+	}
+	nstun::udp_hdr udp = {};
+	std::memcpy(&udp, frame.data() + ihl, sizeof(udp));
+	if (ntohs(udp.len) != udp_len) {
+		*err = "Invalid IPv4 UDP length";
+		return false;
+	}
+
+	nstun::pseudo_hdr4 phdr = {};
+	phdr.saddr = ip.saddr;
+	phdr.daddr = ip.daddr;
+	phdr.zero = 0;
+	phdr.protocol = IPPROTO_UDP;
+	phdr.len = htons(static_cast<uint16_t>(udp_len));
+	uint32_t sum = nstun::compute_checksum_part(&phdr, sizeof(phdr), 0);
+	sum = nstun::compute_checksum_part(frame.data() + ihl, udp_len, sum);
+	if (nstun::finalize_checksum(sum) != 0) {
+		*err = "Invalid IPv4 UDP checksum";
+		return false;
+	}
+
+	out->src_ip = ip.saddr;
+	out->dst_ip = ip.daddr;
+	out->src_port = ntohs(udp.source);
+	out->dst_port = ntohs(udp.dest);
+	out->payload.assign(
+	    reinterpret_cast<const char*>(frame.data() + ihl + sizeof(udp)), udp_len - sizeof(udp));
+	return true;
+}
+
+struct ParsedIpv6Udp {
+	Ipv6Addr src_ip = {};
+	Ipv6Addr dst_ip = {};
+	uint16_t src_port = 0;
+	uint16_t dst_port = 0;
+	std::string payload;
+};
+
+static bool parse_and_verify_ipv6_udp(
+    const std::vector<uint8_t>& frame, ParsedIpv6Udp* out, std::string* err) {
+	if (frame.size() < sizeof(nstun::ip6_hdr)) {
+		*err = "Frame shorter than IPv6 header";
+		return false;
+	}
+	nstun::ip6_hdr ip = {};
+	std::memcpy(&ip, frame.data(), sizeof(ip));
+	if ((ntohl(ip.vtf) >> 28) != 6) {
+		*err = "Unexpected IP version (expected 6)";
+		return false;
+	}
+	const size_t payload_len = ntohs(ip.payload_len);
+	if (sizeof(nstun::ip6_hdr) + payload_len > frame.size()) {
+		*err = "Invalid IPv6 payload_len";
+		return false;
+	}
+	if (ip.next_header != IPPROTO_UDP) {
+		*err = "Unexpected IPv6 next_header (expected UDP)";
+		return false;
+	}
+	if (payload_len < sizeof(nstun::udp_hdr)) {
+		*err = "IPv6 UDP datagram shorter than UDP header";
+		return false;
+	}
+
+	nstun::udp_hdr udp = {};
+	std::memcpy(&udp, frame.data() + sizeof(nstun::ip6_hdr), sizeof(udp));
+	if (ntohs(udp.len) != payload_len) {
+		*err = "Invalid IPv6 UDP length";
+		return false;
+	}
+
+	nstun::pseudo_hdr6 phdr = {};
+	std::memcpy(phdr.saddr, ip.saddr, nstun::IPV6_ADDR_LEN);
+	std::memcpy(phdr.daddr, ip.daddr, nstun::IPV6_ADDR_LEN);
+	phdr.len = htonl(static_cast<uint32_t>(payload_len));
+	phdr.next_header = IPPROTO_UDP;
+	uint32_t sum = nstun::compute_checksum_part(&phdr, sizeof(phdr), 0);
+	sum = nstun::compute_checksum_part(frame.data() + sizeof(nstun::ip6_hdr), payload_len, sum);
+	if (nstun::finalize_checksum(sum) != 0) {
+		*err = "Invalid IPv6 UDP checksum";
+		return false;
+	}
+
+	std::memcpy(out->src_ip.data(), ip.saddr, nstun::IPV6_ADDR_LEN);
+	std::memcpy(out->dst_ip.data(), ip.daddr, nstun::IPV6_ADDR_LEN);
+	out->src_port = ntohs(udp.source);
+	out->dst_port = ntohs(udp.dest);
+	out->payload.assign(
+	    reinterpret_cast<const char*>(frame.data() + sizeof(nstun::ip6_hdr) + sizeof(udp)),
+	    payload_len - sizeof(udp));
 	return true;
 }
 
@@ -1549,6 +1820,230 @@ static void test_malformed_ipv6_tcp_frames_ignored() {
 	session.stop();
 }
 
+static void test_ipv4_inbound_host_to_guest_udp_through_network_loop() {
+	constexpr uint16_t kGuestServicePort = 5353;
+	constexpr int kMaxBindAttempts = 16;
+
+	NstunSession session;
+	uint16_t listen_port = 0;
+	bool started = false;
+	for (int attempt = 0; attempt < kMaxBindAttempts; ++attempt) {
+		if (!probe_free_ipv4_udp_port(&listen_port)) {
+			continue;
+		}
+		session.clear_config();
+		auto* un = session.mutable_user_net();
+		{
+			auto* rule = un->add_rule4();
+			rule->set_direction(NstunRule::HOST_TO_GUEST);
+			rule->set_action(NstunRule::REDIRECT);
+			rule->set_proto(NstunRule::UDP);
+			rule->set_src_ip("127.0.0.1");
+			rule->set_dport(listen_port);
+			rule->set_redirect_port(kGuestServicePort);
+		}
+		{
+			/* Egress-drop policy must still allow replies on accepted
+			 * HOST_TO_GUEST UDP flows while dropping unsolicited traffic. */
+			auto* drop = un->add_rule4();
+			drop->set_direction(NstunRule::GUEST_TO_HOST);
+			drop->set_action(NstunRule::DROP);
+			drop->set_proto(NstunRule::UDP);
+		}
+		if (session.start()) {
+			started = true;
+			break;
+		}
+	}
+	CHECK_MSG(started, "Failed to bind IPv4 HOST_TO_GUEST UDP listener on 127.0.0.1");
+
+	const uint32_t guest_ip = must_parse_ip4(kGuestIp4Str);
+	const uint32_t gw_ip = must_parse_ip4(kGatewayIp4Str);
+
+	ScopedFd host_client(::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+	CHECK(host_client.valid());
+	struct sockaddr_in bind_addr = {};
+	bind_addr.sin_family = AF_INET;
+	bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	bind_addr.sin_port = 0;
+	CHECK(::bind(host_client.get(), reinterpret_cast<struct sockaddr*>(&bind_addr),
+		  sizeof(bind_addr)) == 0);
+	socklen_t bind_len = sizeof(bind_addr);
+	CHECK(::getsockname(host_client.get(), reinterpret_cast<struct sockaddr*>(&bind_addr),
+		  &bind_len) == 0);
+	const uint16_t host_client_port = ntohs(bind_addr.sin_port);
+
+	struct sockaddr_in dst_addr = {};
+	dst_addr.sin_family = AF_INET;
+	dst_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	dst_addr.sin_port = htons(listen_port);
+
+	/* Also create a second local UDP socket that must never receive unsolicited
+	 * guest packets while GUEST_TO_HOST DROP is active. */
+	ScopedFd blocked_sink(::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+	CHECK(blocked_sink.valid());
+	struct sockaddr_in sink_addr = {};
+	sink_addr.sin_family = AF_INET;
+	sink_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sink_addr.sin_port = 0;
+	CHECK(::bind(blocked_sink.get(), reinterpret_cast<struct sockaddr*>(&sink_addr),
+		  sizeof(sink_addr)) == 0);
+	socklen_t sink_len = sizeof(sink_addr);
+	CHECK(::getsockname(blocked_sink.get(), reinterpret_cast<struct sockaddr*>(&sink_addr),
+		  &sink_len) == 0);
+	const uint16_t sink_port = ntohs(sink_addr.sin_port);
+
+	for (const std::string& req : {std::string("udp4-req-1"), std::string("udp4-req-2")}) {
+		CHECK(::sendto(host_client.get(), req.data(), req.size(), MSG_NOSIGNAL,
+			  reinterpret_cast<struct sockaddr*>(&dst_addr),
+			  sizeof(dst_addr)) == static_cast<ssize_t>(req.size()));
+
+		std::vector<uint8_t> in_frame;
+		CHECK(recv_tap_frame(session.guest_tap_fd(), &in_frame));
+		ParsedIpv4Udp in_pkt;
+		std::string err;
+		CHECK_MSG(parse_and_verify_ipv4_udp(in_frame, &in_pkt, &err), "%s", err.c_str());
+		CHECK(in_pkt.src_ip == gw_ip);
+		CHECK(in_pkt.dst_ip == guest_ip);
+		CHECK(in_pkt.src_port == host_client_port);
+		CHECK(in_pkt.dst_port == kGuestServicePort);
+		CHECK(in_pkt.payload == req);
+
+		const std::string reply = "reply:" + req;
+		CHECK(send_tap_frame(
+		    session.guest_tap_fd(), build_ipv4_udp_packet(guest_ip, gw_ip,
+						kGuestServicePort, host_client_port, reply)));
+
+		CHECK_MSG(poll_single_fd(host_client.get(), POLLIN, kIoTimeoutMs) > 0,
+		    "Timed out waiting for IPv4 HOST_TO_GUEST UDP reply");
+		char buf[256] = {};
+		struct sockaddr_in peer = {};
+		socklen_t peer_len = sizeof(peer);
+		ssize_t n = ::recvfrom(host_client.get(), buf, sizeof(buf), 0,
+		    reinterpret_cast<struct sockaddr*>(&peer), &peer_len);
+		CHECK(n == static_cast<ssize_t>(reply.size()));
+		CHECK(std::string(buf, static_cast<size_t>(n)) == reply);
+		CHECK(peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+		CHECK(ntohs(peer.sin_port) == listen_port);
+	}
+
+	/* Unsolicited guest UDP datagram to an unrelated destination port must be dropped. */
+	CHECK(send_tap_frame(session.guest_tap_fd(),
+	    build_ipv4_udp_packet(guest_ip, gw_ip, kGuestServicePort, sink_port, "unsolicited")));
+	CHECK(poll_single_fd(blocked_sink.get(), POLLIN, kQuietTimeoutMs) == 0);
+	CHECK(poll_single_fd(host_client.get(), POLLIN, kQuietTimeoutMs) == 0);
+
+	session.stop();
+}
+
+static void test_ipv6_inbound_host_to_guest_udp_through_network_loop() {
+	if (!has_ipv6_loopback()) {
+		fprintf(stderr, "SKIP: %s (host kernel lacks AF_INET6 ::1 loopback support)\n",
+		    __func__);
+		return;
+	}
+
+	constexpr uint16_t kGuestServicePort = 5353;
+	constexpr int kMaxBindAttempts = 16;
+
+	NstunSession session;
+	uint16_t listen_port = 0;
+	bool started = false;
+	for (int attempt = 0; attempt < kMaxBindAttempts; ++attempt) {
+		if (!probe_free_ipv6_udp_port(&listen_port)) {
+			continue;
+		}
+		session.clear_config();
+		auto* un = session.mutable_user_net();
+		{
+			auto* rule = un->add_rule6();
+			rule->set_direction(NstunRule::HOST_TO_GUEST);
+			rule->set_action(NstunRule::REDIRECT);
+			rule->set_proto(NstunRule::UDP);
+			rule->set_src_ip("::1");
+			rule->set_dport(listen_port);
+			rule->set_redirect_port(kGuestServicePort);
+		}
+		{
+			auto* drop = un->add_rule6();
+			drop->set_direction(NstunRule::GUEST_TO_HOST);
+			drop->set_action(NstunRule::DROP);
+			drop->set_proto(NstunRule::UDP);
+		}
+		if (session.start()) {
+			started = true;
+			break;
+		}
+	}
+	CHECK_MSG(started, "Failed to bind IPv6 HOST_TO_GUEST UDP listener on ::1");
+
+	const Ipv6Addr guest_ip = must_parse_ip6(kGuestIp6Str);
+	const Ipv6Addr gw_ip = must_parse_ip6(kGatewayIp6Str);
+
+	ScopedFd host_client(::socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+	CHECK(host_client.valid());
+	int opt = 1;
+	CHECK(::setsockopt(host_client.get(), IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) == 0);
+	struct sockaddr_in6 bind_addr = {};
+	bind_addr.sin6_family = AF_INET6;
+	bind_addr.sin6_addr = in6addr_loopback;
+	bind_addr.sin6_port = 0;
+	CHECK(::bind(host_client.get(), reinterpret_cast<struct sockaddr*>(&bind_addr),
+		  sizeof(bind_addr)) == 0);
+	socklen_t bind_len = sizeof(bind_addr);
+	CHECK(::getsockname(host_client.get(), reinterpret_cast<struct sockaddr*>(&bind_addr),
+		  &bind_len) == 0);
+	const uint16_t host_client_port = ntohs(bind_addr.sin6_port);
+
+	struct sockaddr_in6 dst_addr = {};
+	dst_addr.sin6_family = AF_INET6;
+	dst_addr.sin6_addr = in6addr_loopback;
+	dst_addr.sin6_port = htons(listen_port);
+
+	for (const std::string& req : {std::string("udp6-req-1"), std::string("udp6-req-2")}) {
+		CHECK(::sendto(host_client.get(), req.data(), req.size(), MSG_NOSIGNAL,
+			  reinterpret_cast<struct sockaddr*>(&dst_addr),
+			  sizeof(dst_addr)) == static_cast<ssize_t>(req.size()));
+
+		std::vector<uint8_t> in_frame;
+		CHECK(recv_tap_frame(session.guest_tap_fd(), &in_frame));
+		ParsedIpv6Udp in_pkt;
+		std::string err;
+		CHECK_MSG(parse_and_verify_ipv6_udp(in_frame, &in_pkt, &err), "%s", err.c_str());
+		CHECK(in_pkt.src_ip == gw_ip);
+		CHECK(in_pkt.dst_ip == guest_ip);
+		CHECK(in_pkt.src_port == host_client_port);
+		CHECK(in_pkt.dst_port == kGuestServicePort);
+		CHECK(in_pkt.payload == req);
+
+		const std::string reply = "reply:" + req;
+		CHECK(send_tap_frame(
+		    session.guest_tap_fd(), build_ipv6_udp_packet(guest_ip, gw_ip,
+						kGuestServicePort, host_client_port, reply)));
+
+		CHECK_MSG(poll_single_fd(host_client.get(), POLLIN, kIoTimeoutMs) > 0,
+		    "Timed out waiting for IPv6 HOST_TO_GUEST UDP reply");
+		char buf[256] = {};
+		struct sockaddr_in6 peer = {};
+		socklen_t peer_len = sizeof(peer);
+		ssize_t n = ::recvfrom(host_client.get(), buf, sizeof(buf), 0,
+		    reinterpret_cast<struct sockaddr*>(&peer), &peer_len);
+		CHECK(n == static_cast<ssize_t>(reply.size()));
+		CHECK(std::string(buf, static_cast<size_t>(n)) == reply);
+		CHECK(IN6_IS_ADDR_LOOPBACK(&peer.sin6_addr));
+		CHECK(ntohs(peer.sin6_port) == listen_port);
+	}
+
+	/* Unsolicited guest UDP6 datagram to an unrelated port must be dropped. */
+	CHECK(send_tap_frame(session.guest_tap_fd(),
+	    build_ipv6_udp_packet(guest_ip, gw_ip, kGuestServicePort,
+		static_cast<uint16_t>(host_client_port == 65535 ? 1 : host_client_port + 1),
+		"unsolicited")));
+	CHECK(poll_single_fd(host_client.get(), POLLIN, kQuietTimeoutMs) == 0);
+
+	session.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1558,6 +2053,8 @@ int main() {
 	test_ipv6_policy_drop_and_reject_through_network_loop();
 	test_ipv6_outbound_redirect_round_trip_through_network_loop();
 	test_ipv6_inbound_host_to_guest_through_network_loop();
+	test_ipv4_inbound_host_to_guest_udp_through_network_loop();
+	test_ipv6_inbound_host_to_guest_udp_through_network_loop();
 	test_malformed_ipv6_tcp_frames_ignored();
 	return 0;
 }

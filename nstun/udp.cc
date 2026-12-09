@@ -412,24 +412,6 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 
 	FlowKey4 key4 = {ip->saddr, ip->daddr, udp->source, udp->dest};
 
-	RuleResult rule = evaluate_rules4(ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_UDP, ip->saddr,
-	    ip->daddr, guest_port, dest_port);
-
-	if (rule.action == NSTUN_ACTION_DROP) {
-		LOG_D("UDP flow %u -> %s:%u dropped by policy", guest_port,
-		    ip4_to_string(ip->daddr).c_str(), dest_port);
-		return;
-	} else if (rule.action == NSTUN_ACTION_REJECT) {
-		LOG_D("UDP flow %u -> %s:%u rejected by policy", guest_port,
-		    ip4_to_string(ip->daddr).c_str(), dest_port);
-		send_icmp4_error(ctx, ip, ntohs(ip->tot_len), ICMP_DEST_UNREACH, ICMP_PORT_UNREACH);
-		return;
-	} else if (rule.action == NSTUN_ACTION_ENCAP_CONNECT) {
-		LOG_W("HTTP CONNECT proxy not supported for UDP, dropping packet to port %u",
-		    dest_port);
-		return;
-	}
-
 	/* Find or create flow */
 	UdpFlow* flow = nullptr;
 	auto it = ctx->ipv4_udp_flows_by_key.find(key4);
@@ -437,6 +419,26 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		flow = it->second.get();
 		flow->last_active = time(NULL);
 	} else {
+		RuleResult rule = evaluate_rules4(ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_UDP,
+		    ip->saddr, ip->daddr, guest_port, dest_port);
+
+		if (rule.action == NSTUN_ACTION_DROP) {
+			LOG_D("UDP flow %u -> %s:%u dropped by policy", guest_port,
+			    ip4_to_string(ip->daddr).c_str(), dest_port);
+			return;
+		} else if (rule.action == NSTUN_ACTION_REJECT) {
+			LOG_D("UDP flow %u -> %s:%u rejected by policy", guest_port,
+			    ip4_to_string(ip->daddr).c_str(), dest_port);
+			send_icmp4_error(
+			    ctx, ip, ntohs(ip->tot_len), ICMP_DEST_UNREACH, ICMP_PORT_UNREACH);
+			return;
+		} else if (rule.action == NSTUN_ACTION_ENCAP_CONNECT) {
+			LOG_W(
+			    "HTTP CONNECT proxy not supported for UDP, dropping packet to port %u",
+			    dest_port);
+			return;
+		}
+
 		if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
 			ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
 			LOG_W(
@@ -737,6 +739,13 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			auto it = ctx->ipv6_udp_flows_by_key.find(key6);
 			if (it != ctx->ipv6_udp_flows_by_key.end()) {
 				flow = it->second.get();
+				if (!flow->host_fd_is_listener || flow->host_fd != listen_fd ||
+				    memcmp(flow->redirect_ip6, &client6->sin6_addr,
+					sizeof(flow->redirect_ip6)) != 0) {
+					LOG_W("Inbound UDP6 flow collides with existing flow, "
+					      "dropping");
+					continue;
+				}
 				flow->last_active = time(NULL);
 			} else {
 				if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
@@ -751,6 +760,9 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->key6 = key6;
 				flow->last_active = time(NULL);
 				flow->is_redirected = true;
+				memcpy(flow->redirect_ip6, &client6->sin6_addr,
+				    sizeof(flow->redirect_ip6));
+				flow->redirect_port = ntohs(client6->sin6_port);
 				flow->use_socks5 = false;
 				flow->state = UdpSocks5State::ESTABLISHED;
 				flow->host_fd_is_listener = true;
@@ -795,7 +807,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			}
 
 			uint32_t client_ip = client4->sin_addr.s_addr;
-			if (client_ip == htonl(INADDR_LOOPBACK)) {
+			if (IN_LOOPBACK(ntohl(client_ip))) {
 				client_ip = ctx->host_ip4; /* Prevent martian drops in guest */
 			}
 
@@ -811,6 +823,12 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			auto it = ctx->ipv4_udp_flows_by_key.find(key4);
 			if (it != ctx->ipv4_udp_flows_by_key.end()) {
 				flow = it->second.get();
+				if (!flow->host_fd_is_listener || flow->host_fd != listen_fd ||
+				    flow->redirect_ip4 != client4->sin_addr.s_addr) {
+					LOG_W("Inbound UDP flow collides with existing flow, "
+					      "dropping");
+					continue;
+				}
 				flow->last_active = time(NULL);
 			} else {
 				if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
@@ -825,6 +843,8 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->key4 = key4;
 				flow->last_active = time(NULL);
 				flow->is_redirected = true;
+				flow->redirect_ip4 = client4->sin_addr.s_addr;
+				flow->redirect_port = ntohs(client4->sin_port);
 				flow->use_socks5 = false;
 				flow->state = UdpSocks5State::ESTABLISHED;
 				flow->host_fd_is_listener = true;
@@ -912,29 +932,30 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 	key6.sport = udp->source;
 	key6.dport = udp->dest;
 
-	RuleResult rule = evaluate_rules6(ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_UDP, ip->saddr,
-	    ip->daddr, guest_port, dest_port);
-
-	if (rule.action == NSTUN_ACTION_DROP) {
-		LOG_D("IPv6 UDP flow %u -> %u dropped by policy", guest_port, dest_port);
-		return;
-	} else if (rule.action == NSTUN_ACTION_REJECT) {
-		LOG_D("IPv6 UDP flow %u -> %u rejected by policy", guest_port, dest_port);
-		send_icmp6_error(ctx, ip, sizeof(ip6_hdr) + payload.size(), ICMP6_DST_UNREACH,
-		    ICMP6_DST_UNREACH_NOPORT);
-		return;
-	} else if (rule.action == NSTUN_ACTION_ENCAP_CONNECT) {
-		LOG_W("HTTP CONNECT proxy not supported for UDP, dropping packet to port %u",
-		    dest_port);
-		return;
-	}
-
 	UdpFlow* flow = nullptr;
 	auto it = ctx->ipv6_udp_flows_by_key.find(key6);
 	if (it != ctx->ipv6_udp_flows_by_key.end()) {
 		flow = it->second.get();
 		flow->last_active = time(NULL);
 	} else {
+		RuleResult rule = evaluate_rules6(ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_UDP,
+		    ip->saddr, ip->daddr, guest_port, dest_port);
+
+		if (rule.action == NSTUN_ACTION_DROP) {
+			LOG_D("IPv6 UDP flow %u -> %u dropped by policy", guest_port, dest_port);
+			return;
+		} else if (rule.action == NSTUN_ACTION_REJECT) {
+			LOG_D("IPv6 UDP flow %u -> %u rejected by policy", guest_port, dest_port);
+			send_icmp6_error(ctx, ip, sizeof(ip6_hdr) + payload.size(),
+			    ICMP6_DST_UNREACH, ICMP6_DST_UNREACH_NOPORT);
+			return;
+		} else if (rule.action == NSTUN_ACTION_ENCAP_CONNECT) {
+			LOG_W(
+			    "HTTP CONNECT proxy not supported for UDP, dropping packet to port %u",
+			    dest_port);
+			return;
+		}
+
 		if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
 			ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
 			LOG_W(
