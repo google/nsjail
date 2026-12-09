@@ -125,15 +125,15 @@ void handle_ip4(Context* ctx, std::span<const uint8_t> payload) {
 		return;
 	}
 
-	/* SSRF gate: reject packets to loopback, link-local, multicast, broadcast, or
-	 * INADDR_ANY. This is the single authoritative check - L4 handlers rely on this
-	 * and do NOT duplicate it. Redirect rules in policy may still target
-	 * loopback intentionally (admin-controlled). */
-	if (IN_LOOPBACK(ntohl(ip->daddr)) || ip4_is_link_local(ip->daddr) ||
-	    ip4_is_multicast(ip->daddr) || ip->daddr == htonl(INADDR_ANY) ||
-	    ip->daddr == htonl(INADDR_BROADCAST)) {
-		LOG_W("Dropping packet destined to loopback, link-local, multicast, ANY, or "
-		      "broadcast: %s",
+	/* SSRF gate: reject packets to loopback, link-local, multicast, broadcast,
+	 * INADDR_ANY, the Tailscale local service (100.100.100.100), IETF protocol
+	 * assignments (192.0.0.0/24) and "this network" (0.0.0.0/8). This is the
+	 * single authoritative check - L4 handlers rely on this and do NOT duplicate
+	 * it. Redirect rules in policy may still target loopback intentionally
+	 * (admin-controlled). */
+	if (ip4_dest_is_host_local(ip->daddr)) {
+		LOG_W("Dropping packet destined to loopback, link-local, multicast, ANY, "
+		      "broadcast, a local service, or protocol assignments: %s",
 		    ip4_to_string(ip->daddr).c_str());
 		return;
 	}

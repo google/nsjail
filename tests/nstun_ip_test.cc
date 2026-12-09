@@ -90,7 +90,7 @@ static sockaddr_storage peer6(const char* ip) {
 }
 
 static std::array<uint8_t, sizeof(nstun::ip4_hdr) + sizeof(nstun::udp_hdr)> make_udp4_packet(
-    uint32_t source) {
+    uint32_t source, uint32_t dst = parse_ip4("203.0.113.10")) {
 	std::array<uint8_t, sizeof(nstun::ip4_hdr) + sizeof(nstun::udp_hdr)> packet{};
 	auto* ip = reinterpret_cast<nstun::ip4_hdr*>(packet.data());
 	auto* udp = reinterpret_cast<nstun::udp_hdr*>(packet.data() + sizeof(*ip));
@@ -99,7 +99,7 @@ static std::array<uint8_t, sizeof(nstun::ip4_hdr) + sizeof(nstun::udp_hdr)> make
 	ip->ttl = 64;
 	ip->protocol = IPPROTO_UDP;
 	ip->saddr = source;
-	ip->daddr = parse_ip4("203.0.113.10");
+	ip->daddr = dst;
 	udp->source = htons(12345);
 	udp->dest = htons(443);
 	udp->len = htons(sizeof(*udp));
@@ -108,9 +108,10 @@ static std::array<uint8_t, sizeof(nstun::ip4_hdr) + sizeof(nstun::udp_hdr)> make
 	return packet;
 }
 
-static int dispatch_udp4(nstun::Context* ctx, uint32_t source) {
+static int dispatch_udp4(nstun::Context* ctx, uint32_t source,
+                         uint32_t dst = parse_ip4("203.0.113.10")) {
 	nstun::udp4_calls = 0;
-	auto packet = make_udp4_packet(source);
+	auto packet = make_udp4_packet(source, dst);
 	nstun::handle_ip4(ctx, packet);
 	return nstun::udp4_calls;
 }
@@ -254,6 +255,37 @@ int main() {
 		CHECK(dispatch_udp6(&ctx6, wrong_src) == 0);
 		uint8_t unspecified6[16] = {};
 		CHECK(dispatch_udp6(&ctx6, unspecified6) == 0);
+	}
+
+	/* Regression for the destination gate missing host-local services outside
+	 * link-local: the Tailscale LocalAPI, the IETF protocol assignment range
+	 * (Oracle Cloud instance metadata lives at 192.0.0.192) and "this network".
+	 */
+	CHECK(!nstun::ip4_is_tailscale_local_service(parse_ip4("100.100.100.199")));
+	CHECK(nstun::ip4_is_tailscale_local_service(parse_ip4("100.100.100.100")));
+	CHECK(!nstun::ip4_is_tailscale_local_service(parse_ip4("100.100.100.101")));
+	CHECK(!nstun::ip4_is_protocol_assignments(parse_ip4("192.0.1.0")));
+	CHECK(nstun::ip4_is_protocol_assignments(parse_ip4("192.0.0.192")));
+	CHECK(!nstun::ip4_is_protocol_assignments(parse_ip4("192.0.1.1")));
+	CHECK(!nstun::ip4_is_this_network(parse_ip4("1.0.0.0")));
+	CHECK(nstun::ip4_is_this_network(parse_ip4("0.0.0.1")));
+	CHECK(!nstun::ip4_dest_is_host_local(parse_ip4("203.0.113.10")));
+	CHECK(!nstun::ip4_dest_is_host_local(parse_ip4("100.100.2.136")));
+	CHECK(nstun::ip4_dest_is_host_local(parse_ip4("100.100.100.100")));
+	CHECK(nstun::ip4_dest_is_host_local(parse_ip4("192.0.0.192")));
+	CHECK(nstun::ip4_dest_is_host_local(parse_ip4("169.254.169.254")));
+	CHECK(nstun::ip4_dest_is_host_local(parse_ip4("127.0.0.1")));
+
+	{
+		nstun::Context ctx{};
+		ctx.guest_ip4 = parse_ip4("10.255.255.2");
+		ctx.ip4_configured = true;
+		CHECK(dispatch_udp4(&ctx, ctx.guest_ip4, parse_ip4("100.100.100.100")) == 0);
+		CHECK(dispatch_udp4(&ctx, ctx.guest_ip4, parse_ip4("192.0.0.192")) == 0);
+		CHECK(dispatch_udp4(&ctx, ctx.guest_ip4, parse_ip4("0.0.0.1")) == 0);
+		CHECK(dispatch_udp4(&ctx, ctx.guest_ip4, parse_ip4("169.254.169.254")) == 0);
+		CHECK(dispatch_udp4(&ctx, ctx.guest_ip4, parse_ip4("100.100.2.136")) == 1);
+		CHECK(dispatch_udp4(&ctx, ctx.guest_ip4, parse_ip4("8.8.8.8")) == 1);
 	}
 
 	return 0;
