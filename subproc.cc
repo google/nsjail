@@ -266,6 +266,7 @@ static void addProc(nsj_t* nsj, pid_t pid, int sock) {
 	pids_t p;
 
 	p.start = time(NULL);
+	p.start_monotonic_usec = util::timeUsec();
 	p.remote_txt = net::connToText(sock, /* remote= */ true, &p.remote_addr);
 	p.pasta_pid = -1;
 
@@ -311,13 +312,17 @@ int countProc(nsj_t* nsj) {
 
 void displayProc(nsj_t* nsj) {
 	LOG_I("Total number of spawned namespaces: %d", countProc(nsj));
-	time_t now = time(NULL);
+	uint64_t now_usec = util::timeUsec();
+	uint64_t limit = nsj->njc.time_limit();
 	for (const auto& pid : nsj->pids) {
-		time_t diff = now - pid.second.start;
-		uint64_t left = nsj->njc.time_limit() ? nsj->njc.time_limit() - (uint64_t)diff : 0;
-		LOG_I("pid=%d, Remote host: %s, Run time: %ld sec. (time left: %s s.)", pid.first,
-		    pid.second.remote_txt.c_str(), (long)diff,
-		    nsj->njc.time_limit() ? std::to_string(left).c_str() : "unlimited");
+		uint64_t elapsed_sec =
+		    (now_usec >= pid.second.start_monotonic_usec)
+			? (now_usec - pid.second.start_monotonic_usec) / 1000000ULL
+			: 0;
+		uint64_t left = (limit > elapsed_sec) ? (limit - elapsed_sec) : 0;
+		LOG_I("pid=%d, Remote host: %s, Run time: %" PRIu64 " sec. (time left: %s s.)",
+		    pid.first, pid.second.remote_txt.c_str(), elapsed_sec,
+		    limit ? std::to_string(left).c_str() : "unlimited");
 	}
 }
 
@@ -433,17 +438,21 @@ int reapProc(nsj_t* nsj) {
 		rv = reapProc(nsj, si.si_pid);
 	}
 
-	time_t now = time(NULL);
+	uint64_t now_usec = util::timeUsec();
+	uint64_t limit = nsj->njc.time_limit();
 	for (const auto& p : nsj->pids) {
-		if (nsj->njc.time_limit() == 0) {
+		if (limit == 0) {
 			continue;
 		}
 		pid_t pid = p.first;
-		time_t diff = now - p.second.start;
-		if ((uint64_t)diff >= nsj->njc.time_limit()) {
-			LOG_I("pid=%d run time >= time limit (%ld >= %" PRIu64 ") (%s). Killing it",
-			    pid, (long)diff, (uint64_t)nsj->njc.time_limit(),
-			    p.second.remote_txt.c_str());
+		uint64_t elapsed_usec = (now_usec >= p.second.start_monotonic_usec)
+					    ? (now_usec - p.second.start_monotonic_usec)
+					    : 0;
+		if (elapsed_usec >= limit * 1000000ULL) {
+			uint64_t elapsed_sec = elapsed_usec / 1000000ULL;
+			LOG_I("pid=%d run time >= time limit (%" PRIu64 " >= %" PRIu64
+			      ") (%s). Killing it",
+			    pid, elapsed_sec, limit, p.second.remote_txt.c_str());
 			/*
 			 * Probably a kernel bug - some processes cannot be killed with KILL if
 			 * they're namespaced, and in a stopped state
