@@ -52,7 +52,7 @@ static void threadMain() {
 			PLOG_E("poll failed");
 			continue;
 		}
-		if (pfd.revents == POLLHUP) {
+		if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN)) {
 			break;
 		}
 
@@ -77,25 +77,16 @@ static void threadMain() {
 		resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
 
 		for (;;) {
-			if (ioctl(unotif_fd, SECCOMP_IOCTL_NOTIF_SEND, &resp) == -1) {
-				if (errno == EINTR) {
-					continue;
-				}
-				if (errno == ENOENT) {
-					break;
-				}
-				/*
-				 * ENOENT means the thread has moved on (killed or interrupted).
-				 * EINPROGRESS indicates either misuse by sending again after
-				 * a successful send (which we're not doing) but we also see it
-				 * when a process is exiting, perhaps related to thread shutdown.
-				 * No need to print for these cases.
-				 */
-				if (errno != ENOENT && errno != EINPROGRESS) {
-					PLOG_E("SECCOMP_IOCTL_NOTIF_SEND failed");
-				}
+			if (ioctl(unotif_fd, SECCOMP_IOCTL_NOTIF_SEND, &resp) == 0) {
 				break;
 			}
+			if (errno == EINTR) {
+				continue;
+			}
+			if (errno != ENOENT && errno != EINPROGRESS) {
+				PLOG_E("SECCOMP_IOCTL_NOTIF_SEND failed");
+			}
+			break;
 		}
 	}
 }
