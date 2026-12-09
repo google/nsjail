@@ -197,6 +197,30 @@ static bool containTSC(nsj_t* nsj) {
 	return true;
 }
 
+static bool containMDWE(nsj_t* nsj) {
+	if (!nsj->njc.memory_deny_write_execute()) {
+		return true;
+	}
+	if (nsj->njc.persona_read_implies_exec()) {
+		LOG_E("memory_deny_write_execute cannot be combined with "
+		      "persona_read_implies_exec");
+		return false;
+	}
+	int cur_persona = ::personality(0xffffffffUL);
+	if (cur_persona != -1 &&
+	    (static_cast<unsigned long>(cur_persona) & READ_IMPLIES_EXEC) != 0) {
+		LOG_E("memory_deny_write_execute cannot be enabled with inherited "
+		      "READ_IMPLIES_EXEC personality");
+		return false;
+	}
+	if (prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0UL, 0UL, 0UL) == -1) {
+		PLOG_E("prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN)");
+		return false;
+	}
+	LOG_D("Memory-Deny-Write-Execute (PR_SET_MDWE) enabled for this jail");
+	return true;
+}
+
 static bool containSetLimits(nsj_t* nsj) {
 	if (nsj->njc.disable_rl()) {
 		return true;
@@ -466,6 +490,7 @@ bool containProc(nsj_t* nsj, int parent_fd, pid_t expected_parent) {
 	RETURN_ON_FAILURE(containCPU(nsj));
 	RETURN_ON_FAILURE(containCoreSched(nsj));
 	RETURN_ON_FAILURE(containTSC(nsj));
+	RETURN_ON_FAILURE(containMDWE(nsj));
 	RETURN_ON_FAILURE(containSetLimits(nsj));
 	RETURN_ON_FAILURE(containPrepareEnv(nsj, parent_fd, expected_parent));
 	RETURN_ON_FAILURE(containMakeFdsCOE(nsj));

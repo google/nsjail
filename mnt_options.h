@@ -85,6 +85,94 @@ inline std::string extractGenericMountOptions(const std::string& options, uintpt
 	return fs_opts;
 }
 
+/*
+ * Validates and applies a comma-separated mount option string onto *flags and
+ * *fs_options, failing closed on error:
+ * - For bind mounts (is_bind == true), every token in a non-empty option string
+ *   must be non-empty and a recognized generic VFS mount option.
+ * - For all mounts, options cannot clear any restrictive flag
+ *   (MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC) already set in *flags.
+ *   Tightening flags (e.g. adding ro/noexec to a writable mount) is allowed.
+ */
+inline bool applyMountOptions(const std::string& options, bool is_bind, uintptr_t* flags,
+    std::string* fs_options, std::string* err_msg) {
+	if (flags == nullptr) {
+		if (err_msg != nullptr) {
+			*err_msg = "internal error: null mount flags pointer";
+		}
+		return false;
+	}
+	if (err_msg != nullptr) {
+		err_msg->clear();
+	}
+
+	const uintptr_t required_restrictions =
+	    (*flags) & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
+
+	if (is_bind && !options.empty()) {
+		size_t start = 0;
+		for (;;) {
+			size_t comma = options.find(',', start);
+			std::string opt = (comma == std::string::npos)
+					      ? options.substr(start)
+					      : options.substr(start, comma - start);
+			if (opt.empty()) {
+				if (err_msg != nullptr) {
+					*err_msg = "empty mount option token in '" + options + "'";
+				}
+				return false;
+			}
+			if (!isGenericMountOption(opt)) {
+				if (err_msg != nullptr) {
+					*err_msg = "unsupported bind-mount option '" + opt + "'";
+				}
+				return false;
+			}
+			if (comma == std::string::npos) {
+				break;
+			}
+			start = comma + 1;
+		}
+	}
+
+	uintptr_t new_flags = *flags;
+	std::string extracted = extractGenericMountOptions(options, &new_flags);
+
+	const uintptr_t cleared = required_restrictions & ~new_flags;
+	if (cleared != 0) {
+		if (err_msg != nullptr) {
+			std::string relaxed;
+			auto appendFlag = [&relaxed](const char* name) {
+				if (!relaxed.empty()) {
+					relaxed.push_back(',');
+				}
+				relaxed.append(name);
+			};
+			if (cleared & MS_RDONLY) {
+				appendFlag("ro");
+			}
+			if (cleared & MS_NOSUID) {
+				appendFlag("nosuid");
+			}
+			if (cleared & MS_NODEV) {
+				appendFlag("nodev");
+			}
+			if (cleared & MS_NOEXEC) {
+				appendFlag("noexec");
+			}
+			*err_msg = "mount options '" + options +
+				   "' cannot relax required mount flag(s): " + relaxed;
+		}
+		return false;
+	}
+
+	*flags = new_flags;
+	if (fs_options != nullptr) {
+		*fs_options = extracted;
+	}
+	return true;
+}
+
 }  // namespace mnt
 
 #endif /* NS_MNT_OPTIONS_H */

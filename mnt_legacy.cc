@@ -109,7 +109,13 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 		mpt.flags |= MS_NOEXEC;
 	}
 	if (proto.has_options()) {
-		mpt.fs_options = mnt::extractGenericMountOptions(proto.options(), &mpt.flags);
+		const bool is_bind = proto.is_bind() || !proto.src_content().empty();
+		std::string err;
+		if (!mnt::applyMountOptions(
+			proto.options(), is_bind, &mpt.flags, &mpt.fs_options, &err)) {
+			LOG_E("Invalid mount options for %s: %s", QC(mpt.dst), err.c_str());
+			return false;
+		}
 	}
 
 	if (proto.has_is_dir()) {

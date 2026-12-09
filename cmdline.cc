@@ -56,6 +56,7 @@
 #include "macros.h"
 #include "mnt.h"
 #include "mnt_newapi.h"
+#include "mnt_options.h"
 #include "user.h"
 #include "util.h"
 
@@ -135,8 +136,8 @@ static const struct custom_option custom_opts[] = {
     { { "enable_clone_newtime", no_argument, nullptr, 0x0408 }, "Use CLONE_NEWTIME. Supported with kernel versions >= 5.3" },
     { { "uid_mapping", required_argument, nullptr, 'U' }, "Add a custom uid mapping of the form inside_uid:outside_uid:count. Setting this requires newuidmap (set-uid) to be present" },
     { { "gid_mapping", required_argument, nullptr, 'G' }, "Add a custom gid mapping of the form inside_gid:outside_gid:count. Setting this requires newgidmap (set-uid) to be present" },
-    { { "bindmount_ro", required_argument, nullptr, 'R' }, "List of mountpoints to be mounted --bind (ro) inside the container. Can be specified multiple times. Supports 'source' syntax, or 'source:dest'" },
-    { { "bindmount", required_argument, nullptr, 'B' }, "List of mountpoints to be mounted --bind (rw) inside the container. Can be specified multiple times. Supports 'source' syntax, or 'source:dest'" },
+    { { "bindmount_ro", required_argument, nullptr, 'R' }, "List of mountpoints to be mounted --bind (ro) inside the container. Can be specified multiple times. Supports 'source', 'source:dest', or 'source:dest:options' (comma-separated generic VFS flags: ro,nosuid,suid,nodev,dev,noexec,exec)" },
+    { { "bindmount", required_argument, nullptr, 'B' }, "List of mountpoints to be mounted --bind (rw) inside the container. Can be specified multiple times. Supports 'source', 'source:dest', or 'source:dest:options' (comma-separated generic VFS flags: ro,rw,nosuid,suid,nodev,dev,noexec,exec)" },
     { { "tmpfsmount", required_argument, nullptr, 'T' }, "List of mountpoints to be mounted as tmpfs (R/W) inside the container. Can be specified multiple times. Supports 'dest' syntax. Alternatively, use '-m none:dest:tmpfs:size=8388608'" },
     { { "mount", required_argument, nullptr, 'm' }, "Arbitrary mount, format src:dst:fs_type:options" },
     { { "symlink", required_argument, nullptr, 's' }, "Symlink, format src:dst" },
@@ -179,6 +180,7 @@ static const struct custom_option custom_opts[] = {
     { { "forward_signals", no_argument, nullptr, 0x708 }, "Forward fatal signals to the child process instead of always using SIGKILL." },
     { { "use_core_scheduling", no_argument, nullptr, 0x709 }, "Enable Linux core scheduling (PR_SCHED_CORE, requires kernel >= 5.14)" },
     { { "user_net", no_argument, nullptr, 0x70A }, "Enable user-mode networking (nstun backend)" },
+    { { "memory_deny_write_execute", no_argument, nullptr, 0x70B }, "Enable Memory-Deny-Write-Execute (PR_SET_MDWE with PR_MDWE_REFUSE_EXEC_GAIN, requires kernel >= 6.3). For effective W^X, also mount writable directories noexec and restrict memfd_create in seccomp" },
     { { "oom_score_adj", required_argument, nullptr, 0x800 }, "OOM score adjustment for the sandbox (-1000 to 1000) (default: not set)" },
 };
 // clang-format on
@@ -323,7 +325,8 @@ void logParams(nsj_t* nsj) {
 	      "max_conns:%u, max_conns_per_ip:%u, time_limit:%u, daemonize:%s, clone_newnet:%s, "
 	      "clone_newuser:%s, clone_newns:%s, clone_newpid:%s, clone_newipc:%s, "
 	      "clone_newuts:%s, cgroupv2:%s, keep_caps:%s, "
-	      "disable_no_new_privs:%s, max_cpus:%u, use_core_scheduling:%s",
+	      "disable_no_new_privs:%s, max_cpus:%u, use_core_scheduling:%s, "
+	      "memory_deny_write_execute:%s",
 	    nsj->njc.hostname().c_str(), QC(nsj->chroot),
 	    nsj->njc.exec_bin().path().empty() ? nsj->argv[0].c_str()
 					       : nsj->njc.exec_bin().path().c_str(),
@@ -334,7 +337,8 @@ void logParams(nsj_t* nsj) {
 	    logYesNo(nsj->njc.clone_newipc()), logYesNo(nsj->njc.clone_newuts()),
 	    logYesNo(nsj->njc.use_cgroupv2()), logYesNo(nsj->njc.keep_caps()),
 	    logYesNo(nsj->njc.disable_no_new_privs()), nsj->njc.max_cpus(),
-	    logYesNo(nsj->njc.use_core_scheduling()));
+	    logYesNo(nsj->njc.use_core_scheduling()),
+	    logYesNo(nsj->njc.memory_deny_write_execute()));
 
 	for (const auto& p : nsj->njc.mount()) {
 		LOG_I("%s: %s", p.is_symlink() ? "Symlink" : "Mount",
@@ -525,6 +529,87 @@ std::string parseMACVlanMode(const char* optarg) {
 		    optarg);
 	}
 	return std::string(optarg);
+}
+
+static bool validateBindMountOptions(
+    const char* flag_name, const char* spec, const std::string& options, bool allow_rw) {
+	if (options.empty()) {
+		LOG_E("Empty mount options in %s %s", flag_name, QC(spec));
+		return false;
+	}
+	size_t start = 0;
+	for (;;) {
+		size_t comma = options.find(',', start);
+		std::string opt = (comma == std::string::npos)
+				      ? options.substr(start)
+				      : options.substr(start, comma - start);
+		if (opt.empty()) {
+			LOG_E("Empty mount option token in %s %s", flag_name, QC(spec));
+			return false;
+		}
+		if (!mnt::isGenericMountOption(opt)) {
+			LOG_E("Unsupported bind-mount option %s in %s %s", QC(opt), flag_name,
+			    QC(spec));
+			return false;
+		}
+		if (!allow_rw && opt == "rw") {
+			LOG_E("Option 'rw' is not allowed with %s %s", flag_name, QC(spec));
+			return false;
+		}
+		if (comma == std::string::npos) {
+			break;
+		}
+		start = comma + 1;
+	}
+	return true;
+}
+
+static bool parseBindMountArg(nsj_t* nsj, const char* flag_name, const char* spec, bool allow_rw) {
+	const std::string arg(spec);
+	size_t first_colon = arg.find(':');
+	size_t second_colon =
+	    (first_colon == std::string::npos) ? std::string::npos : arg.find(':', first_colon + 1);
+	if (second_colon != std::string::npos &&
+	    arg.find(':', second_colon + 1) != std::string::npos) {
+		LOG_E("Too many ':' separators in %s %s (expected source[:dest[:options]])",
+		    flag_name, QC(spec));
+		return false;
+	}
+
+	std::string src;
+	std::string dst;
+	std::string options;
+	if (first_colon == std::string::npos) {
+		src = arg;
+	} else if (second_colon == std::string::npos) {
+		src = arg.substr(0, first_colon);
+		dst = arg.substr(first_colon + 1);
+	} else {
+		src = arg.substr(0, first_colon);
+		dst = arg.substr(first_colon + 1, second_colon - first_colon - 1);
+		options = arg.substr(second_colon + 1);
+		if (!validateBindMountOptions(flag_name, spec, options, allow_rw)) {
+			return false;
+		}
+	}
+
+	if (src.empty()) {
+		LOG_E("Empty source path in %s %s", flag_name, QC(spec));
+		return false;
+	}
+	if (dst.empty()) {
+		dst = src;
+	}
+
+	nsjail::MountPt* p = nsj->njc.add_mount();
+	p->set_src(src);
+	p->set_dst(dst);
+	if (!options.empty()) {
+		p->set_options(options);
+	}
+	p->set_rw(allow_rw);
+	p->set_is_bind(true);
+	return true;
 }
 
 std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
@@ -831,6 +916,9 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 			nsj->njc.mutable_user_net()->set_backend(
 			    nsjail::NsJailConfig_UserNet_Backend_NSTUN);
 			break;
+		case 0x70B:
+			nsj->njc.set_memory_deny_write_execute(true);
+			break;
 		case 'u': {
 			std::vector<std::string> subopts = util::strSplit(optarg, ':');
 			std::string i_id = argFromVec(subopts, 0);
@@ -891,34 +979,18 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 				return nullptr;
 			}
 		} break;
-		case 'R': {
-			std::vector<std::string> subopts = util::strSplit(optarg, ':');
-			std::string src = argFromVec(subopts, 0);
-			std::string dst = argFromVec(subopts, 1);
-			if (dst.empty()) {
-				dst = src;
+		case 'R':
+			if (!parseBindMountArg(
+				nsj.get(), "-R/--bindmount_ro", optarg, /*allow_rw=*/false)) {
+				return nullptr;
 			}
-			nsjail::MountPt* p = nsj->njc.add_mount();
-			p->set_src(src);
-			p->set_dst(dst);
-			p->set_rw(false);
-			p->set_is_bind(true);
-		} break;
-		case 'B': {
-			std::vector<std::string> subopts = util::strSplit(optarg, ':');
-			std::string src = argFromVec(subopts, 0);
-			std::string dst = argFromVec(subopts, 1);
-			if (dst.empty()) {
-				dst = src;
+			break;
+		case 'B':
+			if (!parseBindMountArg(
+				nsj.get(), "-B/--bindmount", optarg, /*allow_rw=*/true)) {
+				return nullptr;
 			}
-			std::string options = argFromVec(subopts, 2);
-			nsjail::MountPt* p = nsj->njc.add_mount();
-			p->set_src(src);
-			p->set_dst(dst);
-			p->set_options(options);
-			p->set_rw(true);
-			p->set_is_bind(true);
-		} break;
+			break;
 		case 'T': {
 			nsjail::MountPt* p = nsj->njc.add_mount();
 			p->set_dst(optarg);
@@ -1127,6 +1199,12 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 			return nullptr;
 			break;
 		}
+	}
+
+	if (nsj->njc.memory_deny_write_execute() && nsj->njc.persona_read_implies_exec()) {
+		LOG_E("--memory_deny_write_execute cannot be combined with "
+		      "--persona_read_implies_exec");
+		return nullptr;
 	}
 
 	if (nsj->njc.daemon() && !logs::logSet()) {

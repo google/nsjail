@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/unotify_syscall_test tests/unotify_stats_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/cmdline_mdwe_test tests/unotify_syscall_test tests/unotify_stats_test
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -156,7 +156,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
 
-.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-nstun-tcp-capacity
+.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -169,13 +169,16 @@ test-mnt-dst-symlink: $(BIN)
 test-mnt-prefix-env: $(BIN)
 	@./tests/mnt_prefix_env_test.sh ./nsjail
 
+test-mnt-flags: $(BIN)
+	@./tests/mnt_flags_test.sh ./nsjail
+
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
 tests/mount_staging_unbindable_test: tests/mount_staging_unbindable_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-nstun-tcp-capacity
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_flow_limit_test, 0)
@@ -186,6 +189,7 @@ test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-d
 	$(call run_test, ./tests/mount_source_anchor_test, 0)
 	$(call run_test, ./tests/mount_staging_unbindable_test, 0)
 	$(call run_test, ./tests/mnt_options_test, 0)
+	$(call run_test, ./tests/cmdline_mdwe_test ./nsjail, 0)
 	$(call run_test, ./tests/unotify_syscall_test, 0)
 	$(call run_test, ./tests/unotify_stats_test, 0)
 	# --- Basic sanity tests ---
@@ -343,6 +347,9 @@ tests/nstun_udp_peer_test: tests/nstun_udp_peer_test.cc nstun/udp_peer.h nstun/c
 tests/mnt_options_test: tests/mnt_options_test.cc mnt_options.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/mnt_options_test.cc -o $@
 
+tests/cmdline_mdwe_test: tests/cmdline_mdwe_test.cc $(filter-out nsjail.o,$(OBJS)) $(LIBS)
+	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< $(filter-out nsjail.o,$(OBJS)) $(LIBS) -o $@ $(LDFLAGS)
+
 tests/unotify_syscall_test: tests/unotify_syscall_test.cc unotify/syscall.cc unotify/syscall.h unotify/syscall_defs.h unotify/record.h logs.cc util.cc $(SRCS_PB_CXX) $(SRCS_PB_H)
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/unotify_syscall_test.cc unotify/syscall.cc logs.cc util.cc $(SRCS_PB_CXX) -o $@ $(LDFLAGS)
 
@@ -359,7 +366,7 @@ caps.o: caps.h nsjail.h config.pb.h logs.h macros.h util.h
 cgroup.o: cgroup.h nsjail.h config.pb.h logs.h util.h
 cgroup2.o: cgroup2.h nsjail.h config.pb.h logs.h util.h
 cmdline.o: cmdline.h nsjail.h config.pb.h caps.h config.h logs.h macros.h
-cmdline.o: mnt.h mnt_newapi.h user.h util.h
+cmdline.o: mnt.h mnt_newapi.h mnt_options.h user.h util.h
 config.o: config.h nsjail.h config.pb.h caps.h cmdline.h logs.h macros.h
 config.o: mnt.h user.h util.h
 contain.o: contain.h nsjail.h config.pb.h caps.h cgroup.h cgroup2.h config.h

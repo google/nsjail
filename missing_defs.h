@@ -506,6 +506,22 @@ struct mount_attr {
 #define PR_SCHED_CORE_SCOPE_THREAD_GROUP 1
 #endif /* !defined(PR_SCHED_CORE) */
 
+#if !defined(PR_SET_MDWE)
+#define PR_SET_MDWE 65
+#endif /* !defined(PR_SET_MDWE) */
+
+#if !defined(PR_GET_MDWE)
+#define PR_GET_MDWE 66
+#endif /* !defined(PR_GET_MDWE) */
+
+#if !defined(PR_MDWE_REFUSE_EXEC_GAIN)
+#define PR_MDWE_REFUSE_EXEC_GAIN (1UL << 0)
+#endif /* !defined(PR_MDWE_REFUSE_EXEC_GAIN) */
+
+#if !defined(PR_MDWE_NO_INHERIT)
+#define PR_MDWE_NO_INHERIT (1UL << 1)
+#endif /* !defined(PR_MDWE_NO_INHERIT) */
+
 /* =========================================================================
  * SECCOMP_FILTER_FLAG_* flags
  * ========================================================================= */

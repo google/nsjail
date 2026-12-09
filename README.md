@@ -69,8 +69,8 @@ docker run --privileged --rm -it nsjail nsjail --user 99999 --group 99999 --chro
 ```bash
 # Filesystem
 -c, --chroot DIR          Chroot directory (default: /)
--R, --bindmount_ro SRC    Read-only bind mount (SRC or SRC:DST)
--B, --bindmount SRC       Read-write bind mount (SRC or SRC:DST)
+-R, --bindmount_ro SRC    Read-only bind mount (SRC, SRC:DST, or SRC:DST:OPTIONS)
+-B, --bindmount SRC       Read-write bind mount (SRC, SRC:DST, or SRC:DST:OPTIONS)
 -T, --tmpfsmount DST      Tmpfs mount at DST
 -m, --mount SRC:DST:TYPE:OPTS  Arbitrary mount
 
@@ -99,6 +99,7 @@ docker run --privileged --rm -it nsjail nsjail --user 99999 --group 99999 --chro
 --cap CAP_NAME            Retain capability (can specify multiple)
 --keep_caps               Retain all capabilities
 --use_core_scheduling     Enable core scheduling (SMT-level isolation, requires kernel >= 5.14)
+--memory_deny_write_execute Enable Memory-Deny-Write-Execute (PR_SET_MDWE, requires kernel >= 6.3)
 
 # Networking
 --iface_own IFACE         Move interface into jail

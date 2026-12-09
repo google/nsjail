@@ -188,10 +188,10 @@ Add a custom uid mapping of the form inside_uid:outside_uid:count. Setting this 
 Add a custom gid mapping of the form inside_gid:outside_gid:count. Setting this requires newgidmap (set-uid) to be present
 .TP
 \fB\-\-bindmount_ro\fR|\fB\-R\fR VALUE
-List of mountpoints to be mounted \fB\-\-bind\fR (ro) inside the container. Can be specified multiple times. Supports 'source' syntax, or 'source:dest'
+List of mountpoints to be mounted \fB\-\-bind\fR (ro) inside the container. Can be specified multiple times. Supports 'source', 'source:dest', or 'source:dest:options' (comma\-separated generic VFS flags: ro,nosuid,suid,nodev,dev,noexec,exec)
 .TP
 \fB\-\-bindmount\fR|\fB\-B\fR VALUE
-List of mountpoints to be mounted \fB\-\-bind\fR (rw) inside the container. Can be specified multiple times. Supports 'source' syntax, or 'source:dest'
+List of mountpoints to be mounted \fB\-\-bind\fR (rw) inside the container. Can be specified multiple times. Supports 'source', 'source:dest', or 'source:dest:options' (comma\-separated generic VFS flags: ro,rw,nosuid,suid,nodev,dev,noexec,exec)
 .TP
 \fB\-\-tmpfsmount\fR|\fB\-T\fR VALUE
 List of mountpoints to be mounted as tmpfs (R/W) inside the container. Can be specified multiple times. Supports 'dest' syntax. Alternatively, use '-m none:dest:tmpfs:size=8388608'
@@ -300,6 +300,9 @@ Forward fatal signals to the child process instead of always using SIGKILL.
 .TP
 \fB\-\-use_pasta\fR
 Use pasta (user-mode networking) to provide networking connectivity
+.TP
+\fB\-\-memory_deny_write_execute\fR
+Enable Memory\-Deny\-Write\-Execute (PR_SET_MDWE with PR_MDWE_REFUSE_EXEC_GAIN, requires kernel >= 6.3). For effective W^X enforcement, also mount writable directories with noexec and restrict memfd_create in seccomp policies.
 .TP
 \fB\-\-oom_score_adj\fR VALUE
 OOM score adjustment for the sandbox (\-1000 to 1000) (default: not set)
