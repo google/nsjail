@@ -1,7 +1,7 @@
-#include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -10,9 +10,17 @@
 
 #include "util.h"
 
+#define CHECK(cond)                                                                                \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			abort();                                                                   \
+		}                                                                                  \
+	} while (0)
+
 static size_t fd_count() {
 	DIR* dir = opendir("/proc/self/fd");
-	assert(dir != nullptr);
+	CHECK(dir != nullptr);
 	size_t count = 0;
 	while (const auto* entry = readdir(dir)) {
 		if (entry->d_name[0] != '.') count++;
@@ -37,51 +45,51 @@ static void send_fds(int sock, size_t payload_size, size_t count, int fd) {
 	for (size_t i = 0; i < count; i++) {
 		memcpy(CMSG_DATA(cmsg) + i * sizeof(int), &fd, sizeof(fd));
 	}
-	assert(sendmsg(sock, &msg, 0) == (ssize_t)payload_size);
+	CHECK(sendmsg(sock, &msg, 0) == (ssize_t)payload_size);
 }
 
 static void test_message(const char* test, int socket_type) {
 	int socks[2];
-	assert(socketpair(AF_UNIX, socket_type | SOCK_CLOEXEC, 0, socks) == 0);
+	CHECK(socketpair(AF_UNIX, socket_type | SOCK_CLOEXEC, 0, socks) == 0);
 	int source = open("/dev/null", O_RDONLY | O_CLOEXEC);
-	assert(source != -1);
+	CHECK(source != -1);
 	size_t before = fd_count();
 	int received = -1;
 	uint32_t message = 0x12345678;
 	if (strcmp(test, "cloexec") == 0) {
-		assert(util::sendFd(socks[0], source));
+		CHECK(util::sendFd(socks[0], source));
 		received = util::recvFd(socks[1]);
-		assert(received >= 0);
+		CHECK(received >= 0);
 		int flags = fcntl(received, F_GETFD);
-		assert(flags != -1 && (flags & FD_CLOEXEC));
+		CHECK(flags != -1 && (flags & FD_CLOEXEC));
 		close(received);
 	} else if (strcmp(test, "short") == 0) {
 		send_fds(socks[0], 1, 1, source);
-		assert(!util::recvMsg(socks[1], &message, &received));
-		assert(message == 0x12345678);
-		assert(received == -1);
+		CHECK(!util::recvMsg(socks[1], &message, &received));
+		CHECK(message == 0x12345678);
+		CHECK(received == -1);
 	} else if (strcmp(test, "truncated_control") == 0) {
 		send_fds(socks[0], sizeof(uint32_t), 80, source);
-		assert(!util::recvMsg(socks[1], &message, &received));
-		assert(message == 0x12345678);
-		assert(received == -1);
+		CHECK(!util::recvMsg(socks[1], &message, &received));
+		CHECK(message == 0x12345678);
+		CHECK(received == -1);
 	} else if (strcmp(test, "oversized") == 0) {
 		send_fds(socks[0], 8, 1, source);
-		assert(!util::recvMsg(socks[1], &message, &received));
-		assert(message == 0x12345678);
-		assert(received == -1);
+		CHECK(!util::recvMsg(socks[1], &message, &received));
+		CHECK(message == 0x12345678);
+		CHECK(received == -1);
 	} else if (strcmp(test, "extra_fds") == 0) {
 		send_fds(socks[0], sizeof(uint32_t), 3, source);
-		assert(util::recvMsg(socks[1], nullptr, &received));
-		assert(received >= 0);
+		CHECK(util::recvMsg(socks[1], nullptr, &received));
+		CHECK(received >= 0);
 		close(received);
 	} else if (strcmp(test, "no_output") == 0) {
 		send_fds(socks[0], sizeof(uint32_t), 1, source);
-		assert(util::recvMsg(socks[1], nullptr, nullptr));
+		CHECK(util::recvMsg(socks[1], nullptr, nullptr));
 	} else {
-		assert(false);
+		CHECK(false);
 	}
-	assert(fd_count() == before);
+	CHECK(fd_count() == before);
 	close(source);
 	close(socks[0]);
 	close(socks[1]);

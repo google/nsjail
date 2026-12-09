@@ -14,7 +14,9 @@
  *
  * Needs root (mount(2) in a private mount namespace); skips when not root.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -58,7 +60,8 @@ int main(void) {
 		return 1;
 	}
 
-	char staging[600], marker[600], clone_a[600], marker_a[600], clone_b[600], marker_b[600];
+	char staging[512], clone_a[512], clone_b[512];
+	char marker[600], marker_a[600], marker_b[600];
 	snprintf(staging, sizeof(staging), "%s/staging", base);
 	snprintf(marker, sizeof(marker), "%s/marker", staging);
 	snprintf(clone_a, sizeof(clone_a), "%s/clone_a", base);

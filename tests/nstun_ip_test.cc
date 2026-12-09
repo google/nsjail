@@ -1,7 +1,7 @@
-#include <assert.h>
-
 #include <arpa/inet.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include <array>
 #include <span>
@@ -12,6 +12,14 @@
 #include "nstun/net_defs.h"
 #include "nstun/tcp.h"
 #include "nstun/udp.h"
+
+#define CHECK(cond)                                                                                \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			abort();                                                                   \
+		}                                                                                  \
+	} while (0)
 
 namespace logs {
 
@@ -40,13 +48,13 @@ void handle_icmp6(Context*, const ip6_hdr*, std::span<const uint8_t>) {}
 
 static uint32_t parse_ip4(const char* str) {
 	uint32_t addr;
-	assert(inet_pton(AF_INET, str, &addr) == 1);
+	CHECK(inet_pton(AF_INET, str, &addr) == 1);
 	return addr;
 }
 
 static bool ip6_is_aws_local_service(const char* str) {
 	std::array<uint8_t, 16> addr = {};
-	assert(inet_pton(AF_INET6, str, addr.data()) == 1);
+	CHECK(inet_pton(AF_INET6, str, addr.data()) == 1);
 	return nstun::ip6_is_aws_local_service(addr.data());
 }
 
@@ -62,7 +70,7 @@ static sockaddr_storage peer6(const char* ip) {
 	sockaddr_storage storage = {};
 	auto* addr = reinterpret_cast<sockaddr_in6*>(&storage);
 	addr->sin6_family = AF_INET6;
-	assert(inet_pton(AF_INET6, ip, &addr->sin6_addr) == 1);
+	CHECK(inet_pton(AF_INET6, ip, &addr->sin6_addr) == 1);
 	return storage;
 }
 
@@ -81,7 +89,7 @@ static std::array<uint8_t, sizeof(nstun::ip4_hdr) + sizeof(nstun::udp_hdr)> make
 	udp->dest = htons(443);
 	udp->len = htons(sizeof(*udp));
 	ip->check = nstun::compute_checksum(ip, sizeof(*ip));
-	assert(nstun::compute_checksum(ip, sizeof(*ip)) == 0);
+	CHECK(nstun::compute_checksum(ip, sizeof(*ip)) == 0);
 	return packet;
 }
 
@@ -111,7 +119,7 @@ static std::array<uint8_t, sizeof(nstun::ip6_hdr) + sizeof(nstun::udp_hdr)> make
 	ip6->next_header = IPPROTO_UDP;
 	ip6->hop_limit = 64;
 	memcpy(ip6->saddr, source, 16);
-	assert(inet_pton(AF_INET6, "2001:db8::10", ip6->daddr) == 1);
+	CHECK(inet_pton(AF_INET6, "2001:db8::10", ip6->daddr) == 1);
 	udp->source = htons(12345);
 	udp->dest = htons(443);
 	udp->len = htons(sizeof(*udp));
@@ -145,57 +153,57 @@ int main() {
 	alignas(4) uint8_t unaligned_ip4[nstun::IPV4_ADDR_LEN + 1] = {};
 	uint32_t loopback4 = parse_ip4("127.0.0.1");
 	memcpy(unaligned_ip4 + 1, &loopback4, sizeof(loopback4));
-	assert(nstun::ip4_from_bytes(unaligned_ip4 + 1) == loopback4);
+	CHECK(nstun::ip4_from_bytes(unaligned_ip4 + 1) == loopback4);
 
 	alignas(in6_addr) uint8_t unaligned_ip6[nstun::IPV6_ADDR_LEN + 1] = {};
-	assert(inet_pton(AF_INET6, "::1", unaligned_ip6 + 1) == 1);
+	CHECK(inet_pton(AF_INET6, "::1", unaligned_ip6 + 1) == 1);
 	in6_addr loopback6 = nstun::ip6_from_bytes(unaligned_ip6 + 1);
-	assert(IN6_IS_ADDR_LOOPBACK(&loopback6));
+	CHECK(IN6_IS_ADDR_LOOPBACK(&loopback6));
 
-	assert(!nstun::ip4_is_link_local(parse_ip4("169.253.255.255")));
-	assert(nstun::ip4_is_link_local(parse_ip4("169.254.0.0")));
-	assert(nstun::ip4_is_link_local(parse_ip4("169.254.169.254")));
-	assert(nstun::ip4_is_link_local(parse_ip4("169.254.255.255")));
-	assert(!nstun::ip4_is_link_local(parse_ip4("169.255.0.0")));
-	assert(!nstun::ip4_is_link_local(parse_ip4("127.0.0.1")));
-	assert(!nstun::ip4_is_link_local(parse_ip4("10.0.0.1")));
+	CHECK(!nstun::ip4_is_link_local(parse_ip4("169.253.255.255")));
+	CHECK(nstun::ip4_is_link_local(parse_ip4("169.254.0.0")));
+	CHECK(nstun::ip4_is_link_local(parse_ip4("169.254.169.254")));
+	CHECK(nstun::ip4_is_link_local(parse_ip4("169.254.255.255")));
+	CHECK(!nstun::ip4_is_link_local(parse_ip4("169.255.0.0")));
+	CHECK(!nstun::ip4_is_link_local(parse_ip4("127.0.0.1")));
+	CHECK(!nstun::ip4_is_link_local(parse_ip4("10.0.0.1")));
 
-	assert(!nstun::ip4_is_multicast(parse_ip4("223.255.255.255")));
-	assert(nstun::ip4_is_multicast(parse_ip4("224.0.0.0")));
-	assert(nstun::ip4_is_multicast(parse_ip4("224.0.0.251")));
-	assert(nstun::ip4_is_multicast(parse_ip4("239.255.255.250")));
-	assert(nstun::ip4_is_multicast(parse_ip4("239.255.255.255")));
-	assert(!nstun::ip4_is_multicast(parse_ip4("240.0.0.0")));
-	assert(!nstun::ip4_is_multicast(parse_ip4("10.0.0.1")));
-	assert(!nstun::ip4_is_multicast(parse_ip4("127.0.0.1")));
+	CHECK(!nstun::ip4_is_multicast(parse_ip4("223.255.255.255")));
+	CHECK(nstun::ip4_is_multicast(parse_ip4("224.0.0.0")));
+	CHECK(nstun::ip4_is_multicast(parse_ip4("224.0.0.251")));
+	CHECK(nstun::ip4_is_multicast(parse_ip4("239.255.255.250")));
+	CHECK(nstun::ip4_is_multicast(parse_ip4("239.255.255.255")));
+	CHECK(!nstun::ip4_is_multicast(parse_ip4("240.0.0.0")));
+	CHECK(!nstun::ip4_is_multicast(parse_ip4("10.0.0.1")));
+	CHECK(!nstun::ip4_is_multicast(parse_ip4("127.0.0.1")));
 
-	assert(!ip6_is_aws_local_service("fd00:ec1:ffff:ffff:ffff:ffff:ffff:ffff"));
-	assert(ip6_is_aws_local_service("fd00:ec2::"));
-	assert(ip6_is_aws_local_service("fd00:ec2::254"));
-	assert(ip6_is_aws_local_service("fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff"));
-	assert(!ip6_is_aws_local_service("fd00:ec3::"));
-	assert(!ip6_is_aws_local_service("fc00::1"));
-	assert(!ip6_is_aws_local_service("fe80::1"));
+	CHECK(!ip6_is_aws_local_service("fd00:ec1:ffff:ffff:ffff:ffff:ffff:ffff"));
+	CHECK(ip6_is_aws_local_service("fd00:ec2::"));
+	CHECK(ip6_is_aws_local_service("fd00:ec2::254"));
+	CHECK(ip6_is_aws_local_service("fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff"));
+	CHECK(!ip6_is_aws_local_service("fd00:ec3::"));
+	CHECK(!ip6_is_aws_local_service("fc00::1"));
+	CHECK(!ip6_is_aws_local_service("fe80::1"));
 
 	uint32_t expected4 = parse_ip4("203.0.113.10");
-	assert(nstun::sockaddr_matches_ip4(peer4("203.0.113.10"), expected4));
-	assert(!nstun::sockaddr_matches_ip4(peer4("203.0.113.11"), expected4));
-	assert(!nstun::sockaddr_matches_ip4(peer6("2001:db8::10"), expected4));
+	CHECK(nstun::sockaddr_matches_ip4(peer4("203.0.113.10"), expected4));
+	CHECK(!nstun::sockaddr_matches_ip4(peer4("203.0.113.11"), expected4));
+	CHECK(!nstun::sockaddr_matches_ip4(peer6("2001:db8::10"), expected4));
 
 	std::array<uint8_t, 16> expected6 = {};
-	assert(inet_pton(AF_INET6, "2001:db8::10", expected6.data()) == 1);
-	assert(nstun::sockaddr_matches_ip6(peer6("2001:db8::10"), expected6.data()));
-	assert(!nstun::sockaddr_matches_ip6(peer6("2001:db8::11"), expected6.data()));
-	assert(!nstun::sockaddr_matches_ip6(peer4("203.0.113.10"), expected6.data()));
+	CHECK(inet_pton(AF_INET6, "2001:db8::10", expected6.data()) == 1);
+	CHECK(nstun::sockaddr_matches_ip6(peer6("2001:db8::10"), expected6.data()));
+	CHECK(!nstun::sockaddr_matches_ip6(peer6("2001:db8::11"), expected6.data()));
+	CHECK(!nstun::sockaddr_matches_ip6(peer4("203.0.113.10"), expected6.data()));
 
 	/* An nstun guest may retain CAP_NET_RAW. Source validation must therefore
 	 * reject the IPv4 unspecified address rather than treating it as trusted. */
 	auto* ctx = new nstun::Context{};
 	ctx->guest_ip4 = parse_ip4("10.255.255.2");
 	ctx->ip4_configured = true;
-	assert(dispatch_udp4(ctx, ctx->guest_ip4) == 1);
-	assert(dispatch_udp4(ctx, parse_ip4("10.255.255.3")) == 0);
-	assert(dispatch_udp4(ctx, htonl(INADDR_ANY)) == 0);
+	CHECK(dispatch_udp4(ctx, ctx->guest_ip4) == 1);
+	CHECK(dispatch_udp4(ctx, parse_ip4("10.255.255.3")) == 0);
+	CHECK(dispatch_udp4(ctx, htonl(INADDR_ANY)) == 0);
 
 	/* Regression for "nstun accepts traffic on unconfigured IP families":
 	 * when IPv4 is left unconfigured (empty user_net.ip4), Context is
@@ -204,9 +212,9 @@ int main() {
 	 * coincidentally matches the unconfigured default. */
 	{
 		auto* unconfigured_ctx = new nstun::Context{};
-		assert(unconfigured_ctx->ip4_configured == false);
-		assert(unconfigured_ctx->guest_ip4 == 0);
-		assert(dispatch_udp4(unconfigured_ctx, htonl(INADDR_ANY)) == 0);
+		CHECK(unconfigured_ctx->ip4_configured == false);
+		CHECK(unconfigured_ctx->guest_ip4 == 0);
+		CHECK(dispatch_udp4(unconfigured_ctx, htonl(INADDR_ANY)) == 0);
 	}
 
 	/* Same class of bug, IPv6 side: when IPv6 is left unconfigured,
@@ -215,22 +223,22 @@ int main() {
 	 * treated as "matches configured guest address"). */
 	{
 		auto* unconfigured_ctx = new nstun::Context{};
-		assert(unconfigured_ctx->ip6_configured == false);
+		CHECK(unconfigured_ctx->ip6_configured == false);
 		uint8_t unspecified6[16] = {};
-		assert(dispatch_udp6(unconfigured_ctx, unspecified6) == 0);
+		CHECK(dispatch_udp6(unconfigured_ctx, unspecified6) == 0);
 	}
 
 	/* Properly configured IPv6 guest addresses must still be accepted. */
 	{
 		auto* ctx6 = new nstun::Context{};
-		assert(inet_pton(AF_INET6, "2001:db8::2", ctx6->guest_ip6) == 1);
+		CHECK(inet_pton(AF_INET6, "2001:db8::2", ctx6->guest_ip6) == 1);
 		ctx6->ip6_configured = true;
-		assert(dispatch_udp6(ctx6, ctx6->guest_ip6) == 1);
+		CHECK(dispatch_udp6(ctx6, ctx6->guest_ip6) == 1);
 		uint8_t wrong_src[16] = {};
-		assert(inet_pton(AF_INET6, "2001:db8::3", wrong_src) == 1);
-		assert(dispatch_udp6(ctx6, wrong_src) == 0);
+		CHECK(inet_pton(AF_INET6, "2001:db8::3", wrong_src) == 1);
+		CHECK(dispatch_udp6(ctx6, wrong_src) == 0);
 		uint8_t unspecified6[16] = {};
-		assert(dispatch_udp6(ctx6, unspecified6) == 0);
+		CHECK(dispatch_udp6(ctx6, unspecified6) == 0);
 	}
 
 	return 0;

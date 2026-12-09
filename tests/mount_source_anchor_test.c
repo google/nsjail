@@ -11,7 +11,9 @@
  *
  * Needs root (mount(2) in a private mount namespace); skips when not root.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -39,7 +41,7 @@ struct fixture {
 	char root[512];
 	char evil[512];
 	char mnt[512];
-	char file[512];
+	char file[600];
 };
 
 static int make_dir(const char* path) {
