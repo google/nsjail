@@ -228,11 +228,86 @@ static void test_rule_matches6() {
 	    matching_src.data(), loopback.data(), 1, 1));
 }
 
+/* Build the rule message the way nstun_init_parent() consumes it: an entry of
+ * user_net().rule4() or user_net().rule6() inside the config. */
+static nsjail::NsJailConfig_UserNet_NstunRule* add_rule(nsjail::NsJailConfig* cfg, bool ipv6) {
+	return ipv6 ? cfg->mutable_user_net()->add_rule6() : cfg->mutable_user_net()->add_rule4();
+}
+
+static nstun::RuleParseStatus parse_rule(
+    const nsjail::NsJailConfig& cfg, bool ipv6, nstun_rule_t* parsed) {
+	*parsed = {};
+	if (ipv6) return nstun::fill_rule_common(cfg.user_net().rule6(0), parsed);
+	return nstun::fill_rule_common(cfg.user_net().rule4(0), parsed);
+}
+
+static void test_proxy_target_validation() {
+	using Rule = nsjail::NsJailConfig_UserNet_NstunRule;
+
+	for (const bool ipv6 : {false, true}) {
+		for (const Rule::Action action : {Rule::ENCAP_SOCKS5, Rule::ENCAP_CONNECT}) {
+			nsjail::NsJailConfig cfg;
+			auto* msg = add_rule(&cfg, ipv6);
+			msg->set_action(action);
+			msg->set_proto(Rule::TCP);
+			nstun_rule_t parsed = {};
+
+			/* The parent uses the proxy only when both redirect_ip4 and
+			 * redirect_port are non-zero, so anything less is rejected */
+			CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::ABORT);
+
+			msg->set_redirect_ip("192.0.2.1");
+			CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::ABORT);
+
+			msg->clear_redirect_ip();
+			msg->set_redirect_port(1080);
+			CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::ABORT);
+
+			msg->set_redirect_port(0);
+			msg->set_redirect_ip("192.0.2.1");
+			CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::ABORT);
+
+			msg->set_redirect_port(1080);
+			msg->set_redirect_ip("0.0.0.0");
+			CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::ABORT);
+
+			msg->set_redirect_ip("192.0.2.1");
+			CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::OK);
+			CHECK(parsed.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+			      parsed.action == NSTUN_ACTION_ENCAP_CONNECT);
+			CHECK(parsed.proto == NSTUN_PROTO_TCP);
+			CHECK(parsed.direction == NSTUN_DIR_GUEST_TO_HOST);
+		}
+
+		/* REDIRECT keeps its meaning: a missing or zero field keeps the original
+		 * destination */
+		nsjail::NsJailConfig cfg;
+		auto* msg = add_rule(&cfg, ipv6);
+		msg->set_action(Rule::REDIRECT);
+		msg->set_proto(Rule::TCP);
+		nstun_rule_t parsed = {};
+
+		CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::OK);
+		CHECK(parsed.action == NSTUN_ACTION_REDIRECT);
+
+		msg->set_redirect_port(8443);
+		CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::OK);
+
+		msg->set_redirect_ip(ipv6 ? "2001:db8::1" : "192.0.2.1");
+		CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::OK);
+
+		msg->set_redirect_port(0);
+		msg->set_redirect_ip(ipv6 ? "::" : "0.0.0.0");
+		CHECK(parse_rule(cfg, ipv6, &parsed) == nstun::RuleParseStatus::OK);
+	}
+}
+
 int main() {
 	test_ip4_cidr();
 	test_ip6_cidr();
 	test_ipv6_redirect_presence();
 	test_port_validation();
+	test_proxy_target_validation();
 	test_rule_matches4();
 	test_rule_matches6();
 	return 0;

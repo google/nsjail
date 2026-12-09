@@ -200,6 +200,27 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		return RuleParseStatus::ABORT;
 	}
 
+	if (r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_SOCKS5 ||
+	    r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT) {
+		/* The data path uses the proxy only when both redirect_ip4 and
+		 * redirect_port are non-zero (see handle_tcp4); with a zero field it
+		 * connects directly to the destination chosen by the guest. */
+		if (!r.has_redirect_ip() || !r.has_redirect_port()) {
+			LOG_E("Proxy encapsulation requires 'redirect_ip' and 'redirect_port'");
+			return RuleParseStatus::ABORT;
+		}
+		if (r.redirect_port() == 0) {
+			LOG_E("Proxy encapsulation requires a non-zero 'redirect_port'");
+			return RuleParseStatus::ABORT;
+		}
+		/* The proxy is always IPv4, see nstun_init_parent() */
+		uint32_t proxy_ip = 0;
+		if (inet_pton(AF_INET, r.redirect_ip().c_str(), &proxy_ip) == 1 && proxy_ip == 0) {
+			LOG_E("Proxy encapsulation requires a non-zero 'redirect_ip'");
+			return RuleParseStatus::ABORT;
+		}
+	}
+
 	if (r.direction() == nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST) {
 		nr->direction = NSTUN_DIR_HOST_TO_GUEST;
 	} else {
