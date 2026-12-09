@@ -799,7 +799,10 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 			(NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK) &&
 		    seq + 1 == flow->seq_from_guest && ack == flow->ack_from_guest) {
 			flow->peer_window = ntohs(tcp->window);
+			uint32_t saved_seq = flow->seq_to_guest;
+			flow->seq_to_guest = flow->ack_from_guest;
 			tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_ACK);
+			flow->seq_to_guest = saved_seq;
 			push_to_guest(ctx, flow);
 			return;
 		}
@@ -1797,7 +1800,8 @@ void TcpFlow::periodic_check(Context* ctx, time_t now) {
 	int32_t in_flight = static_cast<int32_t>(this->max_seq_to_guest - this->ack_from_guest);
 	size_t available = this->tx_buffer.size() - this->tx_acked_offset;
 
-	/* Retransmit unacked FIN regardless of in_flight (handles prior tap_fd EAGAIN) */
+	/* Retransmit unacked FIN regardless of in_flight (handles lost FIN or prior RTO tap_fd
+	 * EAGAIN) */
 	if (this->fin_sent && !this->fin_acked && available == 0) {
 		uint32_t saved_seq = this->seq_to_guest;
 		this->seq_to_guest = this->ack_from_guest;

@@ -8,8 +8,27 @@
 #include <limits>
 
 #include "config.pb.h"
+#include "nstun/icmp.h"
 #include "nstun/policy.h"
 #include "nstun/tcp.h"
+#include "nstun/udp.h"
+
+namespace nstun {
+void UdpFlow::handle_host_event(Context*, int, uint32_t) {}
+bool UdpFlow::is_stale(time_t) const { return false; }
+void UdpFlow::destroy(Context*) {}
+
+void IcmpFlow::handle_host_event(Context*, int, uint32_t) {}
+bool IcmpFlow::is_stale(time_t) const { return false; }
+void IcmpFlow::destroy(Context*) {}
+
+void TcpFlow::handle_host_event(Context*, int, uint32_t) {}
+void TcpFlow::periodic_check(Context*, time_t) {}
+bool TcpFlow::is_stale(time_t) const { return false; }
+void TcpFlow::destroy(Context*) {}
+
+Context::~Context() = default;
+}  // namespace nstun
 
 #define CHECK(cond)                                                                                \
 	do {                                                                                       \
@@ -73,28 +92,28 @@ static nstun::RuleParseStatus parse_common(
 }
 
 static void test_ipv6_redirect_presence() {
-	auto* ctx = new nstun::Context();
+	nstun::Context ctx{};
 	nstun_rule_t rule = {};
 	rule.direction = NSTUN_DIR_GUEST_TO_HOST;
 	rule.action = NSTUN_ACTION_REDIRECT;
 	rule.proto = NSTUN_PROTO_TCP;
 	rule.is_ipv6 = true;
 	rule.redirect_port = 8443;
-	ctx->rules.push_back(rule);
+	ctx.rules.push_back(rule);
 
 	std::array<uint8_t, 16> src = {};
 	std::array<uint8_t, 16> dst = {};
 	auto result = nstun::evaluate_rules6(
-	    ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP, src.data(), dst.data(), 12345, 443);
+	    &ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP, src.data(), dst.data(), 12345, 443);
 	CHECK(result.action == NSTUN_ACTION_REDIRECT);
 	CHECK(!result.has_redirect_ip6);
 	CHECK(result.redirect_port == 8443);
 
 	std::array<uint8_t, 16> redirect = {};
 	CHECK(inet_pton(AF_INET6, "2001:db8::1", redirect.data()) == 1);
-	std::copy(redirect.begin(), redirect.end(), ctx->rules[0].redirect_ip6);
+	std::copy(redirect.begin(), redirect.end(), ctx.rules[0].redirect_ip6);
 	result = nstun::evaluate_rules6(
-	    ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP, src.data(), dst.data(), 12345, 443);
+	    &ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP, src.data(), dst.data(), 12345, 443);
 	CHECK(result.has_redirect_ip6);
 	CHECK(std::equal(redirect.begin(), redirect.end(), result.redirect_ip6));
 }

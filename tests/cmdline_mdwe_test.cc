@@ -67,7 +67,19 @@ static pid_t waitpidRetry(pid_t pid, int* status) {
 	return res;
 }
 
-static std::string writeTempConfig(const std::string& content) {
+struct TempFile {
+	std::string path;
+	explicit TempFile(std::string p) : path(std::move(p)) {}
+	~TempFile() {
+		if (!path.empty()) {
+			unlink(path.c_str());
+		}
+	}
+	TempFile(const TempFile&) = delete;
+	TempFile& operator=(const TempFile&) = delete;
+};
+
+static TempFile writeTempConfig(const std::string& content) {
 	const char* tmpdir = getenv("TMPDIR");
 	if (tmpdir == nullptr || tmpdir[0] == '\0') {
 		tmpdir = "/tmp";
@@ -79,7 +91,7 @@ static std::string writeTempConfig(const std::string& content) {
 	CHECK(fd >= 0);
 	writeAll(fd, content.data(), content.size());
 	CHECK(close(fd) == 0);
-	return std::string(buf.data());
+	return TempFile(std::string(buf.data()));
 }
 
 static int runNsjail(const char* nsjail_bin, const std::vector<std::string>& args) {
@@ -189,19 +201,21 @@ static void testCmdlineMdweParsing() {
 	    parseCmdline({"-Ml", "--port", "31337", "--disable_proc", "--memory_deny_write_execute",
 		"--persona_read_implies_exec", "--", "/bin/true"}) == nullptr);
 
-	/* Rejected when combined across config file and CLI */
-	std::string cfg_mdwe = writeTempConfig("mode: ONCE\nmemory_deny_write_execute: true\n");
-	nsj = parseCmdline({"--config", cfg_mdwe, "--", "/bin/true"});
+	/* Rejected when combined across config file and CLI, or within a single config */
+	TempFile cfg_mdwe = writeTempConfig("mode: ONCE\nmemory_deny_write_execute: true\n");
+	nsj = parseCmdline({"--config", cfg_mdwe.path, "--", "/bin/true"});
 	CHECK(nsj != nullptr);
 	CHECK(nsj->njc.memory_deny_write_execute());
-	CHECK(parseCmdline({"--config", cfg_mdwe, "--persona_read_implies_exec", "--",
+	CHECK(parseCmdline({"--config", cfg_mdwe.path, "--persona_read_implies_exec", "--",
 		  "/bin/true"}) == nullptr);
-	unlink(cfg_mdwe.c_str());
 
-	std::string cfg_persona = writeTempConfig("mode: ONCE\npersona_read_implies_exec: true\n");
-	CHECK(parseCmdline({"--config", cfg_persona, "--memory_deny_write_execute", "--",
+	TempFile cfg_persona = writeTempConfig("mode: ONCE\npersona_read_implies_exec: true\n");
+	CHECK(parseCmdline({"--config", cfg_persona.path, "--memory_deny_write_execute", "--",
 		  "/bin/true"}) == nullptr);
-	unlink(cfg_persona.c_str());
+
+	TempFile cfg_both = writeTempConfig(
+	    "mode: ONCE\nmemory_deny_write_execute: true\npersona_read_implies_exec: true\n");
+	CHECK(parseCmdline({"--config", cfg_both.path, "--", "/bin/true"}) == nullptr);
 }
 
 static void testCmdlineBindMountOptions() {
@@ -381,11 +395,10 @@ static void testLiveNsjailMdwe(const char* nsjail_bin) {
 				  "mount { src: \"" +
 				  std::string(self_path) +
 				  "\" dst: \"/tmp/mdwe_probe\" is_bind: true rw: false }\n";
-	std::string cfg_path = writeTempConfig(cfg_content);
+	TempFile cfg_file = writeTempConfig(cfg_content);
 	int cfg_rc = runNsjail(
 	    nsjail_bin, {"-q", "--user", "99999", "--group", "99999", "--disable_proc", "--config",
-			    cfg_path, "--", "/tmp/mdwe_probe", "--mdwe-probe-enabled"});
-	unlink(cfg_path.c_str());
+			    cfg_file.path, "--", "/tmp/mdwe_probe", "--mdwe-probe-enabled"});
 	CHECK(cfg_rc == 0);
 }
 

@@ -30,6 +30,21 @@ enum llevel_t getLogLevel() { return ERROR; }
 
 namespace nstun {
 
+void UdpFlow::handle_host_event(Context*, int, uint32_t) {}
+bool UdpFlow::is_stale(time_t) const { return false; }
+void UdpFlow::destroy(Context*) {}
+
+void IcmpFlow::handle_host_event(Context*, int, uint32_t) {}
+bool IcmpFlow::is_stale(time_t) const { return false; }
+void IcmpFlow::destroy(Context*) {}
+
+void TcpFlow::handle_host_event(Context*, int, uint32_t) {}
+void TcpFlow::periodic_check(Context*, time_t) {}
+bool TcpFlow::is_stale(time_t) const { return false; }
+void TcpFlow::destroy(Context*) {}
+
+Context::~Context() = default;
+
 static int udp4_calls = 0;
 static int udp6_calls = 0;
 
@@ -198,12 +213,12 @@ int main() {
 
 	/* An nstun guest may retain CAP_NET_RAW. Source validation must therefore
 	 * reject the IPv4 unspecified address rather than treating it as trusted. */
-	auto* ctx = new nstun::Context{};
-	ctx->guest_ip4 = parse_ip4("10.255.255.2");
-	ctx->ip4_configured = true;
-	CHECK(dispatch_udp4(ctx, ctx->guest_ip4) == 1);
-	CHECK(dispatch_udp4(ctx, parse_ip4("10.255.255.3")) == 0);
-	CHECK(dispatch_udp4(ctx, htonl(INADDR_ANY)) == 0);
+	nstun::Context ctx{};
+	ctx.guest_ip4 = parse_ip4("10.255.255.2");
+	ctx.ip4_configured = true;
+	CHECK(dispatch_udp4(&ctx, ctx.guest_ip4) == 1);
+	CHECK(dispatch_udp4(&ctx, parse_ip4("10.255.255.3")) == 0);
+	CHECK(dispatch_udp4(&ctx, htonl(INADDR_ANY)) == 0);
 
 	/* Regression for "nstun accepts traffic on unconfigured IP families":
 	 * when IPv4 is left unconfigured (empty user_net.ip4), Context is
@@ -211,10 +226,10 @@ int main() {
 	 * packets FROM 0.0.0.0 must not be treated as trusted merely because it
 	 * coincidentally matches the unconfigured default. */
 	{
-		auto* unconfigured_ctx = new nstun::Context{};
-		CHECK(unconfigured_ctx->ip4_configured == false);
-		CHECK(unconfigured_ctx->guest_ip4 == 0);
-		CHECK(dispatch_udp4(unconfigured_ctx, htonl(INADDR_ANY)) == 0);
+		nstun::Context unconfigured_ctx{};
+		CHECK(unconfigured_ctx.ip4_configured == false);
+		CHECK(unconfigured_ctx.guest_ip4 == 0);
+		CHECK(dispatch_udp4(&unconfigured_ctx, htonl(INADDR_ANY)) == 0);
 	}
 
 	/* Same class of bug, IPv6 side: when IPv6 is left unconfigured,
@@ -222,23 +237,23 @@ int main() {
 	 * must not slip through (memcmp(src, guest_ip6, ...) == 0 must not be
 	 * treated as "matches configured guest address"). */
 	{
-		auto* unconfigured_ctx = new nstun::Context{};
-		CHECK(unconfigured_ctx->ip6_configured == false);
+		nstun::Context unconfigured_ctx{};
+		CHECK(unconfigured_ctx.ip6_configured == false);
 		uint8_t unspecified6[16] = {};
-		CHECK(dispatch_udp6(unconfigured_ctx, unspecified6) == 0);
+		CHECK(dispatch_udp6(&unconfigured_ctx, unspecified6) == 0);
 	}
 
 	/* Properly configured IPv6 guest addresses must still be accepted. */
 	{
-		auto* ctx6 = new nstun::Context{};
-		CHECK(inet_pton(AF_INET6, "2001:db8::2", ctx6->guest_ip6) == 1);
-		ctx6->ip6_configured = true;
-		CHECK(dispatch_udp6(ctx6, ctx6->guest_ip6) == 1);
+		nstun::Context ctx6{};
+		CHECK(inet_pton(AF_INET6, "2001:db8::2", ctx6.guest_ip6) == 1);
+		ctx6.ip6_configured = true;
+		CHECK(dispatch_udp6(&ctx6, ctx6.guest_ip6) == 1);
 		uint8_t wrong_src[16] = {};
 		CHECK(inet_pton(AF_INET6, "2001:db8::3", wrong_src) == 1);
-		CHECK(dispatch_udp6(ctx6, wrong_src) == 0);
+		CHECK(dispatch_udp6(&ctx6, wrong_src) == 0);
 		uint8_t unspecified6[16] = {};
-		CHECK(dispatch_udp6(ctx6, unspecified6) == 0);
+		CHECK(dispatch_udp6(&ctx6, unspecified6) == 0);
 	}
 
 	return 0;

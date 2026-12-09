@@ -10,12 +10,21 @@ if [ "${NSJAIL_NEWAPI_MOUNT_NS:-}" != 1 ]; then
         echo "SKIP: requires Linux, root/CAP_SYS_ADMIN and mount namespaces"
         exit 77
     fi
-    kernel_major=$(uname -r | cut -d. -f1)
-    kernel_minor=$(uname -r | cut -d. -f2)
+    kernel_major=$(uname -r | cut -d. -f1 | sed 's/[^0-9].*//')
+    kernel_minor=$(uname -r | cut -d. -f2 | sed 's/[^0-9].*//')
     if [ "$kernel_major" -lt 6 ] ||
         { [ "$kernel_major" -eq 6 ] && [ "$kernel_minor" -lt 3 ]; }; then
         echo "SKIP: requires Linux >= 6.3"
         exit 77
+    fi
+    nsjail_probe_bin=${1:-./nsjail}
+    if [ -x "$nsjail_probe_bin" ]; then
+        newapi_probe_err=$(LC_ALL=C "$nsjail_probe_bin" --experimental_mnt=new -Mo \
+            --chroot / --user 99999 --group 99999 --disable_proc -- /bin/true 2>&1 || true)
+        if printf '%s\n' "$newapi_probe_err" | grep -Fq "fsopen('tmpfs'): Function not implemented"; then
+            echo "SKIP: fsopen(2) returned ENOSYS"
+            exit 77
+        fi
     fi
     exec unshare --mount --propagation private env NSJAIL_NEWAPI_MOUNT_NS=1 "$0" "$@"
 fi

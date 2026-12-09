@@ -520,7 +520,7 @@ static void test_idle_flow_resets_rto_timer_on_new_flight() {
 	CHECK(drain_tap_frames(f.tap_fds[1]).empty());
 }
 
-/* Inbound retransmitted SYN|ACK keeps unscaled window and resends ACK. */
+/* Inbound retransmitted SYN|ACK keeps unscaled window and resends ACK at ack_from_guest. */
 static void test_inbound_retransmitted_syn_ack_resends_ack_unscaled() {
 	TcpFixture f;
 	f.flow->inbound = true;
@@ -528,12 +528,19 @@ static void test_inbound_retransmitted_syn_ack_resends_ack_unscaled() {
 	f.flow->peer_window = 32768;
 	f.flow->seq_from_guest = 5000;
 	f.flow->ack_to_guest = 5000;
+	/* Simulate data already sent past ack_from_guest (1000) before the guest's
+	 * retransmitted SYN|ACK arrives. */
+	f.flow->tx_buffer.assign(4096, 'D');
+	f.flow->seq_to_guest = 1000 + 4096;
+	f.flow->max_seq_to_guest = f.flow->seq_to_guest;
 
 	inject_guest_tcp4(
 	    &f.ctx, f.key4, 4999, 1000, NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK, 4096);
 	auto frames = drain_tap_frames(f.tap_fds[1]);
 	CHECK(frames.size() == 1U);
 	CHECK(frames[0].flags == NSTUN_TCP_FLAG_ACK);
+	CHECK(frames[0].seq == 1000U);
+	CHECK(f.flow->seq_to_guest == 1000U + 4096U);
 	CHECK(f.flow->peer_window == 4096U); /* Unscaled per RFC 7323 */
 }
 
@@ -592,6 +599,9 @@ static void test_epollhup_drains_over_64kb_and_backpressured_response() {
 	while (written < kTotalBytes) {
 		ssize_t n = send(
 		    f.host_fds[1], expected.data() + written, kTotalBytes - written, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
 		CHECK(n > 0);
 		written += static_cast<size_t>(n);
 	}
@@ -962,6 +972,9 @@ static void test_epollhup_bidirectional_backpressure_rearms_epollout_no_deadlock
 	while (dl_written < kHostToGuestBytes) {
 		ssize_t n = send(f.host_fds[1], expected_dl.data() + dl_written,
 		    kHostToGuestBytes - dl_written, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
 		CHECK(n > 0);
 		dl_written += static_cast<size_t>(n);
 	}
@@ -1199,7 +1212,7 @@ static void test_epoll_in_err_hup_drains_buffered_response() {
 	int avail = 0;
 	for (;;) {
 		CHECK(ioctl(client_fd, FIONREAD, &avail) == 0);
-		if (static_cast<size_t>(avail) >= kTotalBytes) {
+		if (avail >= 0 && static_cast<size_t>(avail) >= kTotalBytes) {
 			break;
 		}
 		CHECK(std::chrono::steady_clock::now() < deadline);
@@ -1371,14 +1384,8 @@ static void test_simultaneous_close_tap_eagain_preserves_guest_fin_ack() {
 			f.flow->periodic_check(&f.ctx, 102);
 			got_ack = has_guest_fin_ack(drain_tap_frames(f.tap_fds[1]));
 		}
-		if (!got_ack) {
-			CHECK(f.ctx.ipv4_tcp_flows_by_key.count(f.key4) == 1U);
-			inject_guest_tcp4(&f.ctx, f.key4, guest_fin_seq, host_fin_ack,
-			    NSTUN_TCP_FLAG_FIN | NSTUN_TCP_FLAG_ACK, 65535);
-			got_ack = has_guest_fin_ack(drain_tap_frames(f.tap_fds[1]));
-			CHECK(f.ctx.ipv4_tcp_flows_by_key.count(f.key4) == 0U);
-		}
 		CHECK(got_ack);
+		CHECK(f.flow->guest_fin_acked);
 	}
 }
 
