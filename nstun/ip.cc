@@ -81,7 +81,6 @@ void handle_ip4(Context* ctx, std::span<const uint8_t> payload) {
 		return;
 	}
 
-	const uint8_t* l4_payload = payload.data() + ihl;
 	size_t l4_len = tot_len - ihl;
 
 	/* Drop IP fragments: nstun does not reassemble, and non-first

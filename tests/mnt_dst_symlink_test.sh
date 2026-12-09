@@ -45,7 +45,11 @@ kernel_major=$(uname -r | cut -d. -f1 | sed 's/[^0-9].*//')
 kernel_minor=$(uname -r | cut -d. -f2 | sed 's/[^0-9].*//')
 if [ "$kernel_major" -gt 6 ] ||
    { [ "$kernel_major" -eq 6 ] && [ "$kernel_minor" -ge 3 ]; }; then
-    modes="old new"
+    probe_err=$(LC_ALL=C "$nsjail_bin" --experimental_mnt=new -Mo \
+        --user 99999 --group 99999 --disable_proc --chroot / -- /bin/true 2>&1 || true)
+    if ! printf '%s\n' "$probe_err" | grep -Fq "fsopen('tmpfs'): Function not implemented"; then
+        modes="old new"
+    fi
 fi
 
 for mode in $modes; do

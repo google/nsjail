@@ -25,11 +25,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdlib.h>
-// clang-format off
-/* https://github.com/google/nsjail/issues/250 */
 #include <sys/mount.h>
-// clang-format on
-#include <linux/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -44,6 +40,7 @@
 
 #include "logs.h"
 #include "macros.h"
+#include "missing_defs.h"
 #include "mnt.h"
 #include "mnt_options.h"
 #include "util.h"
@@ -229,9 +226,16 @@ static std::string normalizeMountPath(const std::string& path) {
 	return normalized;
 }
 
+enum class RestrictSubtreeResult {
+	kRestricted,
+	kUnsupported,
+	kFailed,
+};
+
 #if defined(__NR_mount_setattr) && defined(MOUNT_ATTR_RDONLY) && defined(MOUNT_ATTR_NOSUID) &&     \
-    defined(MOUNT_ATTR_NODEV) && defined(MOUNT_ATTR_NOEXEC) && defined(AT_RECURSIVE) &&            \
-    defined(AT_SYMLINK_NOFOLLOW) && defined(AT_NO_AUTOMOUNT)
+    defined(MOUNT_ATTR_NODEV) && defined(MOUNT_ATTR_NOEXEC) && defined(MOUNT_ATTR_SIZE_VER0) &&    \
+    defined(AT_RECURSIVE) && defined(AT_SYMLINK_NOFOLLOW) && defined(AT_NO_AUTOMOUNT) &&           \
+    defined(AT_EMPTY_PATH)
 static bool applyMountSetattr(const std::string& path, uintptr_t flags, bool recursive) {
 	struct mount_attr attr = {};
 
@@ -262,47 +266,93 @@ static bool applyMountSetattr(const std::string& path, uintptr_t flags, bool rec
 	return true;
 }
 
+static bool applyMountSetattrFd(int fd, uintptr_t flags, bool recursive) {
+	struct mount_attr attr = {};
+
+	if (flags & MS_RDONLY) {
+		attr.attr_set |= MOUNT_ATTR_RDONLY;
+	}
+	if (flags & MS_NOSUID) {
+		attr.attr_set |= MOUNT_ATTR_NOSUID;
+	}
+	if (flags & MS_NODEV) {
+		attr.attr_set |= MOUNT_ATTR_NODEV;
+	}
+	if (flags & MS_NOEXEC) {
+		attr.attr_set |= MOUNT_ATTR_NOEXEC;
+	}
+
+	unsigned int at_flags = AT_EMPTY_PATH;
+	if (recursive) {
+		at_flags |= AT_RECURSIVE;
+	}
+
+	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t)"", (uintptr_t)at_flags,
+		(uintptr_t)&attr, sizeof(attr)) < 0) {
+		PLOG_D("mount_setattr(fd=%d, flags=0x%" PRIx64 ", recursive=%d)", fd,
+		    (uint64_t)attr.attr_set, recursive ? 1 : 0);
+		return false;
+	}
+	return true;
+}
+
 /*
  * Apply requested per-mount restrictions recursively to cloned submounts right
  * after the bind mount is attached (before any later mounts are staged beneath
- * it). This handles submounts with escaped characters, locked flags, autofs,
- * stacked mounts, and inaccessible parent directories in a single kernel walk,
- * while leaving the top mount writable during staging if its source was writable.
+ * it). Anchor the newly attached mount via parent_fd/basename (or newroot when
+ * basename is ".") and AT_EMPTY_PATH so intermediate symlinks cannot redirect
+ * fstatvfs() or mount_setattr().
  */
-static bool restrictSubtreeWithSetattr(const std::string& dstpath, uintptr_t flags) {
-	const std::string norm_dst = normalizeMountPath(dstpath);
+static RestrictSubtreeResult restrictSubtreeWithSetattr(int parent_fd, const std::string& basename,
+    const char* newroot, const std::string& dst, uintptr_t flags) {
+	int mounted_fd = -1;
+	if (basename == ".") {
+		mounted_fd =
+		    TEMP_FAILURE_RETRY(openat(AT_FDCWD, newroot, O_PATH | O_CLOEXEC | O_DIRECTORY));
+	} else {
+		mounted_fd = TEMP_FAILURE_RETRY(
+		    openat(parent_fd, basename.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
+	}
+	if (mounted_fd < 0) {
+		PLOG_D("openat(mounted target) for %s", QC(dst));
+		return RestrictSubtreeResult::kUnsupported;
+	}
+	defer {
+		close(mounted_fd);
+	};
+
 	const bool recursive_ro = (flags & (MS_REC | MS_RDONLY)) == (MS_REC | MS_RDONLY);
 
 	struct statvfs original_vfs = {};
-	if (recursive_ro && TEMP_FAILURE_RETRY(statvfs(norm_dst.c_str(), &original_vfs)) == -1) {
-		PLOG_D("statvfs('%s') before mount_setattr", norm_dst.c_str());
-		return false;
+	if (recursive_ro && TEMP_FAILURE_RETRY(fstatvfs(mounted_fd, &original_vfs)) == -1) {
+		PLOG_D("fstatvfs(mounted_fd=%d) before mount_setattr for %s", mounted_fd, QC(dst));
+		return RestrictSubtreeResult::kUnsupported;
 	}
 
-	if (!applyMountSetattr(norm_dst, flags, /*recursive=*/true)) {
-		return false;
+	if (!applyMountSetattrFd(mounted_fd, flags, /*recursive=*/true)) {
+		return RestrictSubtreeResult::kUnsupported;
 	}
 
 	if (recursive_ro && !(original_vfs.f_flag & ST_RDONLY)) {
 		struct mount_attr writable_top = {};
 		writable_top.attr_clr = MOUNT_ATTR_RDONLY;
-		if (util::syscall(__NR_mount_setattr, (uintptr_t)AT_FDCWD,
-			(uintptr_t)norm_dst.c_str(),
-			(uintptr_t)(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT),
-			(uintptr_t)&writable_top, sizeof(writable_top)) < 0) {
-			PLOG_W(
-			    "mount_setattr(clear top-level readonly) for '%s'", norm_dst.c_str());
+		if (util::syscall(__NR_mount_setattr, (uintptr_t)mounted_fd, (uintptr_t)"",
+			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&writable_top,
+			sizeof(writable_top)) < 0) {
+			PLOG_W("mount_setattr(clear top-level readonly) for %s", QC(dst));
+			return RestrictSubtreeResult::kFailed;
 		}
 	}
-	return true;
+	return RestrictSubtreeResult::kRestricted;
 }
 #else
 static bool applyMountSetattr(const std::string&, uintptr_t, bool) {
 	return false;
 }
 
-static bool restrictSubtreeWithSetattr(const std::string&, uintptr_t) {
-	return false;
+static RestrictSubtreeResult restrictSubtreeWithSetattr(
+    int, const std::string&, const char*, const std::string&, uintptr_t) {
+	return RestrictSubtreeResult::kUnsupported;
 }
 #endif
 
@@ -433,8 +483,17 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 		return false;
 	}
 
-	if ((mpt->flags & MS_REC) && restrictSubtreeWithSetattr(dstpath, mpt->flags)) {
-		mpt->submounts_restricted = true;
+	if (mpt->flags & MS_REC) {
+		switch (restrictSubtreeWithSetattr(
+		    parent_fd, basename, newroot, mpt->dst, mpt->flags)) {
+		case RestrictSubtreeResult::kRestricted:
+			mpt->submounts_restricted = true;
+			break;
+		case RestrictSubtreeResult::kUnsupported:
+			break;
+		case RestrictSubtreeResult::kFailed:
+			return false;
+		}
 	}
 
 	mpt->mounted = true;

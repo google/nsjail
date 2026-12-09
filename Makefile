@@ -369,8 +369,8 @@ cpu.o: cpu.h nsjail.h config.pb.h logs.h util.h
 logs.o: logs.h macros.h util.h nsjail.h config.pb.h
 mnt.o: mnt.h nsjail.h config.pb.h logs.h macros.h mnt_legacy.h mnt_newapi.h
 mnt.o: subproc.h util.h
-mnt_legacy.o: mnt_legacy.h mnt.h mnt_options.h nsjail.h config.pb.h logs.h macros.h util.h
-mnt_newapi.o: mnt_newapi.h mnt.h mnt_options.h nsjail.h config.pb.h logs.h util.h
+mnt_legacy.o: mnt_legacy.h mnt.h mnt_options.h nsjail.h config.pb.h logs.h macros.h missing_defs.h util.h
+mnt_newapi.o: mnt_newapi.h mnt.h mnt_options.h nsjail.h config.pb.h logs.h missing_defs.h util.h
 net.o: net.h contain.h nsjail.h config.pb.h logs.h macros.h nstun/nstun.h util.h
 nsjail.o: nsjail.h config.pb.h cgroup2.h cmdline.h logs.h macros.h net.h
 nsjail.o: sandbox.h subproc.h unotify/unotify.h util.h

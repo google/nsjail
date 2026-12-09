@@ -215,7 +215,7 @@ void logMsg(enum llevel_t ll, const char* fn, int ln, bool perr, const char* fmt
 	}
 
 	int pid = getpid();
-	int tid = gettid();
+	int tid = syscall(__NR_gettid);
 	if (logLevels[ll].print_funcline) {
 		msg.append("[")
 		    .append(std::to_string(pid))

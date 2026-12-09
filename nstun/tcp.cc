@@ -842,7 +842,6 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 	FlowKey4 key4 = {ip->saddr, ip->daddr, tcp->source, tcp->dest};
 
 	uint32_t seq = ntohl(tcp->seq);
-	uint32_t ack = ntohl(tcp->ack_seq);
 
 	auto it = ctx->ipv4_tcp_flows_by_key.find(key4);
 	TcpFlow* flow = nullptr;
@@ -1309,7 +1308,6 @@ void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 	key6.dport = tcp->dest;
 
 	uint32_t seq = ntohl(tcp->seq);
-	uint32_t ack = ntohl(tcp->ack_seq);
 
 	auto it = ctx->ipv6_tcp_flows_by_key.find(key6);
 	TcpFlow* flow = nullptr;
@@ -1420,7 +1418,7 @@ void TcpFlow::handle_host_event(Context* ctx, int fd, uint32_t events) {
 }
 
 void TcpFlow::periodic_check(Context* ctx, time_t now) {
-	if (this->syn_acked && this->seq_to_guest > this->ack_from_guest &&
+	if (this->syn_acked && (int32_t)(this->seq_to_guest - this->ack_from_guest) > 0 &&
 	    (now - this->last_active >= 2)) {
 		LOG_D("TCP RTO triggered for flow (fd=%d)", this->host_fd);
 		this->seq_to_guest = this->ack_from_guest;

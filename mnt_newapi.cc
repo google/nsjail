@@ -22,14 +22,11 @@
 #include "mnt_newapi.h"
 
 #include <fcntl.h>
-// clang-format off
-/* https://github.com/google/nsjail/issues/250 */
 #include <sys/mount.h>
-// clang-format on
-#include <linux/mount.h>
 #include <sys/syscall.h>
 
 #include "logs.h"
+#include "missing_defs.h"
 #include "util.h"
 
 /*
@@ -550,7 +547,8 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	 */
 	bool src_is_dir = false;
 	bool src_stat_ok = false;
-	if ((mpt.flags & MS_BIND) && !mpt.src.empty()) {
+	if ((mpt.flags & MS_BIND) && !mpt.src.empty() && !mpt.mpt->is_symlink() &&
+	    mpt.mpt->src_content().empty()) {
 		struct stat st;
 		mpt.src_fd = TEMP_FAILURE_RETRY(open(mpt.src.c_str(), O_PATH | O_CLOEXEC));
 		if (mpt.src_fd == -1) {
@@ -583,12 +581,24 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 }
 
 bool isAvailable() {
-	if (util::kernelVersionAtLeast(6, 3, 0)) {
-		LOG_D("New mount API available (kernel >= 6.3)");
-		return true;
+	if (!util::kernelVersionAtLeast(6, 3, 0)) {
+		LOG_W("New mount API unavailable (kernel < 6.3)");
+		return false;
 	}
-	LOG_W("New mount API unavailable (kernel < 6.3)");
-	return false;
+	/*
+	 * Restricted or seccomp-filtered Linux >= 6.3 environments may return
+	 * ENOSYS for fsopen(2). EPERM before unshare(CLONE_NEWUSER) is expected
+	 * and still indicates that the syscall is supported.
+	 */
+	int fd = util::syscall(__NR_fsopen, (uintptr_t)"tmpfs", (uintptr_t)FSOPEN_CLOEXEC);
+	if (fd >= 0) {
+		close(fd);
+	} else if (errno == ENOSYS) {
+		LOG_W("New mount API unavailable (fsopen returned ENOSYS)");
+		return false;
+	}
+	LOG_D("New mount API available (kernel >= 6.3)");
+	return true;
 }
 
 bool remountPt(mnt::mount_t& mpt) {
