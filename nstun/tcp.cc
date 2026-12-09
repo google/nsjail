@@ -472,6 +472,9 @@ bool flush_to_host(Context* ctx, TcpFlow* flow) {
 			return true;
 		}
 	}
+	if (sent_any) {
+		flow->last_active = time(NULL);
+	}
 
 	bool has_pending = flow->rx_sent_offset < flow->rx_buffer.size();
 	uint32_t in_event = flow->epoll_in_disabled ? 0U : static_cast<uint32_t>(EPOLLIN);
@@ -522,6 +525,7 @@ static void handle_socks5_init_host(Context* ctx, TcpFlow* flow, int fd) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
 	}
+	flow->last_active = time(NULL);
 
 	flow->proxy_rx_buffer.insert(flow->proxy_rx_buffer.end(), reinterpret_cast<uint8_t*>(&buf),
 	    reinterpret_cast<uint8_t*>(&buf) + recv_len);
@@ -589,6 +593,7 @@ static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 			tcp_rst_and_destroy(ctx, flow);
 			return;
 		}
+		flow->last_active = time(NULL);
 		flow->proxy_rx_buffer.insert(
 		    flow->proxy_rx_buffer.end(), buf.data, buf.data + recv_len);
 	}
@@ -625,6 +630,7 @@ static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
 	}
+	flow->last_active = time(NULL);
 
 	auto& rx = flow->proxy_rx_buffer;
 	rx.insert(rx.end(), buf, buf + recv_len);
@@ -678,6 +684,7 @@ static void handle_data_transfer_host(Context* ctx, TcpFlow* flow, int fd) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
 	}
+	flow->last_active = time(NULL);
 
 	flow->tx_buffer.insert(flow->tx_buffer.end(), buf, buf + recv_len);
 
@@ -1214,6 +1221,7 @@ void handle_host_tcp_connected(Context* ctx, TcpFlow* flow, int fd) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
 	}
+	flow->last_active = time(NULL);
 
 	struct epoll_event ev = {.events = EPOLLIN | EPOLLERR | EPOLLHUP, .data = {.fd = fd}};
 	epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, fd, &ev);
@@ -1269,6 +1277,7 @@ void handle_host_tcp_data_eof(Context* ctx, TcpFlow* flow, int fd) {
 	    flow->epoll_in_disabled);
 	if (!flow->host_eof) {
 		flow->host_eof = true;
+		flow->last_active = time(NULL);
 		if (!flow->epoll_in_disabled) {
 			if (flow->host_fd_in_epoll) {
 				struct epoll_event ev = {
@@ -1290,7 +1299,12 @@ void handle_host_tcp_data_eof(Context* ctx, TcpFlow* flow, int fd) {
 
 void handle_host_tcp(Context* ctx, TcpFlow* flow, uint32_t events) {
 	int fd = flow->host_fd;
-	flow->last_active = time(NULL);
+
+	/* last_active is stamped by the handlers below, and only when the event
+	 * moves the flow forward (data, EOF, proxy reply, connect completion,
+	 * flushed bytes). A hangup under backpressure moves nothing: stamping
+	 * there restarted the idle timer of a dead flow and kept it away from
+	 * garbage_collect(). */
 
 	LOG_D("handle_host_tcp fd=%d, events=0x%x, state=%d", fd, events, (int)flow->state);
 
@@ -1364,6 +1378,7 @@ void handle_host_tcp(Context* ctx, TcpFlow* flow, uint32_t events) {
 					}
 				}
 				flow->host_eof = true;
+				flow->last_active = time(NULL);
 				flow->epoll_in_disabled = true;
 				push_to_guest(ctx, flow);
 				if (ctx->flows_by_fd.find(fd) == ctx->flows_by_fd.end()) {
@@ -1376,7 +1391,8 @@ void handle_host_tcp(Context* ctx, TcpFlow* flow, uint32_t events) {
 			/* Backpressure paused draining before kernel receive queue reached
 			 * EOF. Detach fd from epoll to stop EPOLLHUP/EPOLLERR spin; keep
 			 * host_fd open so unread bytes resume once tx_buffer drops below
-			 * TCP_TX_BUFFER_RESUME. */
+			 * TCP_TX_BUFFER_RESUME. Nothing moved forward, so last_active keeps
+			 * its age and garbage_collect() can still reap this flow. */
 			if (flow->host_fd_in_epoll) {
 				epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
 				flow->host_fd_in_epoll = false;
@@ -1408,6 +1424,8 @@ void handle_host_tcp(Context* ctx, TcpFlow* flow, uint32_t events) {
 			flow->epoll_out_registered = false;
 			close(fd);
 			flow->host_fd = -1;
+			/* Host side is finished: the guest gets a full timeout window to close */
+			flow->last_active = time(NULL);
 			if (flow->guest_eof && flow->guest_fin_acked &&
 			    flow->tx_buffer.size() <= flow->tx_acked_offset && flow->fin_acked) {
 				tcp_destroy_flow(ctx, flow);
