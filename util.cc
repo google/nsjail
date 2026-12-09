@@ -538,7 +538,7 @@ const std::string rLimName(int res) {
 }
 
 uint64_t timeUsec(void) {
-	struct timespec ts;
+	struct timespec ts = {};
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000ULL;
 }

@@ -55,6 +55,7 @@ static const int nssigs[] = {
 struct pids_t {
 	pid_t pid;
 	time_t start;
+	uint64_t start_monotonic_usec = 0;
 	int pidfd;
 	std::string remote_txt;
 	struct sockaddr_in6 remote_addr;
