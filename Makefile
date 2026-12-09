@@ -221,6 +221,7 @@ ifeq ($(NL3_EXISTS), yes)
 	$(call run_test, ./nsjail --config tests/traffic-drop-tcp4.cfg -q -t 1 -- /bin/bash -c 'sleep 10', 137)
 	$(call run_test, ./nsjail --config tests/traffic-drop-udp6.cfg -q -t 1 -- /bin/bash -c 'sleep 10', 137)
 	$(call run_test, ./nsjail --config tests/traffic-mixed.cfg -q -t 1 -- /bin/bash -c 'sleep 10', 137)
+	$(call run_test, ./tests/traffic_rule_order_test.sh ./nsjail, 0)
 endif
 
 	# --- IPv4-only NAT tests ---

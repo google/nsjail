@@ -817,8 +817,16 @@ static bool parseIp6(const std::string& ip_str, struct in6_addr* addr, int* mask
 }
 
 #ifdef HAVE_LIBNL3
-static bool applyTrafficRule(
-    struct nl_sock* sk, const nsjail::NsJailConfig_TrafficRule& rule, int family) {
+/*
+ * Rules without an explicit priority are placed before the previously added one, which would
+ * evaluate them in reverse config order. Give each rule its own priority, ascending in config
+ * order, and keep them all below the main table lookup (32766).
+ */
+static constexpr uint32_t kTrafficRulePrioBase = 1000;
+static constexpr size_t kTrafficRuleMax = 30000;
+
+static bool applyTrafficRule(struct nl_sock* sk, const nsjail::NsJailConfig_TrafficRule& rule,
+    int family, uint32_t prio) {
 	struct rtnl_rule* rtnl_rule = rtnl_rule_alloc();
 	if (!rtnl_rule) {
 		LOG_E("rtnl_rule_alloc() failed");
@@ -826,6 +834,7 @@ static bool applyTrafficRule(
 	}
 
 	rtnl_rule_set_family(rtnl_rule, family);
+	rtnl_rule_set_prio(rtnl_rule, prio);
 
 	if (rule.has_src_ip() && !rule.src_ip().empty()) {
 		struct nl_addr* addr;
@@ -933,11 +942,16 @@ bool initNsFromChild(nsj_t* nsj) {
 			LOG_E("nl_connect() failed");
 			return false;
 		}
+		if (static_cast<size_t>(nsj->njc.traffic_rule_size()) > kTrafficRuleMax) {
+			LOG_E("Too many traffic_rule entries (max %zu)", kTrafficRuleMax);
+			return false;
+		}
+		uint32_t prio = kTrafficRulePrioBase;
 		for (const auto& rule : nsj->njc.traffic_rule()) {
 			int family = (rule.ip_family() == nsjail::NsJailConfig_TrafficRule::IPV6)
 					 ? AF_INET6
 					 : AF_INET;
-			if (!applyTrafficRule(sk, rule, family)) {
+			if (!applyTrafficRule(sk, rule, family, prio++)) {
 				return false;
 			}
 		}
