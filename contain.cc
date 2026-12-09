@@ -222,6 +222,12 @@ static bool containMDWE(nsj_t* nsj) {
 }
 
 static bool containSetLimits(nsj_t* nsj) {
+	/* Undo setFDLimit() for the child, 'soft' and disable_rl refer to the caller's limit */
+	if (util::setrlimit(RLIMIT_NOFILE, nsj->orig_rlimit_nofile) == -1) {
+		PLOG_E("util::setrlimit(0, RLIMIT_NOFILE, %" PRIu64 ")",
+		    nsj->orig_rlimit_nofile.rlim_cur);
+		return false;
+	}
 	if (nsj->njc.disable_rl()) {
 		return true;
 	}

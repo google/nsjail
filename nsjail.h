@@ -29,6 +29,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -88,6 +89,7 @@ struct nsj_t {
 	std::vector<std::string> argv;
 	uid_t orig_uid;
 	uid_t orig_euid;
+	struct rlimit64 orig_rlimit_nofile;
 	/*
 	 * Map of active child processes.
 	 * Thread-safety: Mutated exclusively by the main thread.
