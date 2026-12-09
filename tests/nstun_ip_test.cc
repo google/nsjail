@@ -67,6 +67,20 @@ static uint32_t parse_ip4(const char* str) {
 	return addr;
 }
 
+static bool ip4_is_azure_local_service(const char* str) {
+	return nstun::ip4_is_azure_local_service(parse_ip4(str));
+}
+
+static bool ip4_is_alibaba_local_service(const char* str) {
+	return nstun::ip4_is_alibaba_local_service(parse_ip4(str));
+}
+
+static bool ip6_is_gce_local_service(const char* str) {
+	std::array<uint8_t, nstun::IPV6_ADDR_LEN> addr;
+	assert(inet_pton(AF_INET6, str, addr.data()) == 1);
+	return nstun::ip6_is_gce_local_service(addr.data());
+}
+
 static bool ip6_is_aws_local_service(const char* str) {
 	std::array<uint8_t, 16> addr = {};
 	CHECK(inet_pton(AF_INET6, str, addr.data()) == 1);
@@ -199,6 +213,22 @@ int main() {
 	CHECK(!ip6_is_aws_local_service("fd00:ec3::"));
 	CHECK(!ip6_is_aws_local_service("fc00::1"));
 	CHECK(!ip6_is_aws_local_service("fe80::1"));
+
+	assert(ip4_is_azure_local_service("168.63.129.16"));
+	assert(!ip4_is_azure_local_service("168.63.129.15"));
+	assert(!ip4_is_azure_local_service("168.63.129.17"));
+	assert(!ip4_is_azure_local_service("169.254.169.254"));
+
+	assert(ip4_is_alibaba_local_service("100.100.100.200"));
+	assert(!ip4_is_alibaba_local_service("100.100.100.199"));
+	assert(!ip4_is_alibaba_local_service("100.100.100.201"));
+	assert(!ip4_is_alibaba_local_service("100.64.0.1"));
+
+	assert(!ip6_is_gce_local_service("fd20:ce::253"));
+	assert(ip6_is_gce_local_service("fd20:ce::254"));
+	assert(!ip6_is_gce_local_service("fd20:ce::255"));
+	assert(!ip6_is_gce_local_service("fd20:cf::254"));
+	assert(!ip6_is_gce_local_service("fd00:ec2::254"));
 
 	uint32_t expected4 = parse_ip4("203.0.113.10");
 	CHECK(nstun::sockaddr_matches_ip4(peer4("203.0.113.10"), expected4));

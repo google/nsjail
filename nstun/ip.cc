@@ -125,15 +125,17 @@ void handle_ip4(Context* ctx, std::span<const uint8_t> payload) {
 		return;
 	}
 
-	/* SSRF gate: reject packets to loopback, link-local, multicast, broadcast, or
-	 * INADDR_ANY. This is the single authoritative check - L4 handlers rely on this
-	 * and do NOT duplicate it. Redirect rules in policy may still target
-	 * loopback intentionally (admin-controlled). */
+	/* SSRF gate: reject packets to loopback, link-local, multicast, broadcast,
+	 * INADDR_ANY, or a cloud provider's instance metadata service. This is the
+	 * single authoritative check - L4 handlers rely on this and do NOT duplicate
+	 * it. Redirect rules in policy may still target loopback intentionally
+	 * (admin-controlled). */
 	if (IN_LOOPBACK(ntohl(ip->daddr)) || ip4_is_link_local(ip->daddr) ||
 	    ip4_is_multicast(ip->daddr) || ip->daddr == htonl(INADDR_ANY) ||
-	    ip->daddr == htonl(INADDR_BROADCAST)) {
-		LOG_W("Dropping packet destined to loopback, link-local, multicast, ANY, or "
-		      "broadcast: %s",
+	    ip->daddr == htonl(INADDR_BROADCAST) || ip4_is_azure_local_service(ip->daddr) ||
+	    ip4_is_alibaba_local_service(ip->daddr)) {
+		LOG_W("Dropping packet destined to loopback, link-local, multicast, ANY, "
+		      "broadcast, or cloud metadata service: %s",
 		    ip4_to_string(ip->daddr).c_str());
 		return;
 	}
@@ -256,8 +258,10 @@ void handle_ip6(Context* ctx, std::span<const uint8_t> payload) {
 	}
 	if (IN6_IS_ADDR_LINKLOCAL(&dst_addr) ||
 	    IN6_IS_ADDR_SITELOCAL(&dst_addr) ||
-	    ip6_is_aws_local_service(ip6->daddr)) {
-		LOG_D("Dropping IPv6 packet to link/site-local or AWS local-service address: %s",
+	    ip6_is_aws_local_service(ip6->daddr) ||
+	    ip6_is_gce_local_service(ip6->daddr)) {
+		LOG_D("Dropping IPv6 packet to link/site-local or cloud metadata-service "
+		      "address: %s",
 		    ip6_to_string(ip6->daddr).c_str());
 		return;
 	}
