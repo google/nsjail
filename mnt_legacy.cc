@@ -183,6 +183,10 @@ static bool mountSymlink(
 
 static bool mountWithDynamicContent(mount_t* mpt, const std::string& mount_dst,
     const std::string& dstpath, const std::string& tmpdir) {
+	if (tmpdir.empty()) {
+		LOG_E("Dynamic content staging directory not initialized");
+		return false;
+	}
 	static uint64_t counter = 0;
 	std::string srcpath = tmpdir + "/dynamic." + std::to_string(++counter);
 	defer {
@@ -689,6 +693,15 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 	return true;
 }
 
+static bool hasDynamicContentMount(const nsj_t* nsj) {
+	for (const auto& proto : nsj->njc.mount()) {
+		if (!proto.is_symlink() && !proto.src_content().empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t>* mounted_mpts) {
 	if (chdir("/") == -1) {
 		PLOG_E("chdir('/')");
@@ -725,15 +738,58 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		return nullptr;
 	}
 
-	auto tmpdir = mnt::findWorkDir(nsj, "tmp");
-	if (!tmpdir) {
-		return nullptr;
-	}
+	std::unique_ptr<std::string> tmpdir;
+	std::string stage_dir;
+	bool tmpdir_mounted = false;
+	defer {
+		if (tmpdir_mounted && umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
+			PLOG_W("umount2('%s', MNT_DETACH)", tmpdir->c_str());
+		}
+	};
 
-	if (mount(nullptr, tmpdir->c_str(), "tmpfs", 0,
-		("size=" + std::to_string(tmpfsSize)).c_str()) == -1) {
-		PLOG_E("mount('%s', tmpfs)", tmpdir->c_str());
-		return nullptr;
+	if (hasDynamicContentMount(nsj)) {
+		tmpdir = mnt::findWorkDir(nsj, "tmp");
+		if (!tmpdir) {
+			return nullptr;
+		}
+
+		/*
+		 * Isolate the dynamic-content staging tmpfs behind an MS_UNBINDABLE
+		 * outer shield mount. Marking the staging tmpfs itself MS_UNBINDABLE
+		 * makes single-file MS_BIND in mountWithDynamicContent() fail with
+		 * EINVAL, whereas leaving an unshielded tmpfs under /tmp or
+		 * /run/user/<uid> lets any recursive bind of an ancestor directory
+		 * (e.g. --chroot / or -B /tmp) clone a writable, executable tmpfs
+		 * into the jail.
+		 */
+		if (mount(nullptr, tmpdir->c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+			"size=65536") == -1) {
+			PLOG_E("mount('%s', tmpfs)", tmpdir->c_str());
+			return nullptr;
+		}
+		tmpdir_mounted = true;
+
+		if (mount(nullptr, tmpdir->c_str(), nullptr, MS_UNBINDABLE, nullptr) == -1) {
+			PLOG_E("mount('%s', MS_UNBINDABLE)", tmpdir->c_str());
+			return nullptr;
+		}
+
+		stage_dir = *tmpdir + "/stage";
+		if (mkdir(stage_dir.c_str(), 0700) == -1) {
+			PLOG_E("mkdir('%s', 0700)", stage_dir.c_str());
+			return nullptr;
+		}
+
+		if (mount(nullptr, stage_dir.c_str(), "tmpfs", 0,
+			("size=" + std::to_string(tmpfsSize)).c_str()) == -1) {
+			PLOG_E("mount('%s', tmpfs)", stage_dir.c_str());
+			return nullptr;
+		}
+
+		if (mount(nullptr, stage_dir.c_str(), nullptr, MS_PRIVATE, nullptr) == -1) {
+			PLOG_E("mount('%s', MS_PRIVATE)", stage_dir.c_str());
+			return nullptr;
+		}
 	}
 
 	for (const auto& proto : nsj->njc.mount()) {
@@ -747,7 +803,7 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 			continue;
 		}
 
-		if (!mountSinglePoint(&mpt, destdir->c_str(), tmpdir->c_str())) {
+		if (!mountSinglePoint(&mpt, destdir->c_str(), stage_dir.c_str())) {
 			if (mpt.mpt->mandatory()) {
 				LOG_E("Failed to mount mandatory point: %s", QC(mpt.dst));
 				return nullptr;
@@ -769,9 +825,12 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		}
 	}
 
-	if (umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
-		PLOG_E("umount2('%s', MNT_DETACH)", tmpdir->c_str());
-		return nullptr;
+	if (tmpdir_mounted) {
+		tmpdir_mounted = false;
+		if (umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
+			PLOG_E("umount2('%s', MNT_DETACH)", tmpdir->c_str());
+			return nullptr;
+		}
 	}
 
 	return destdir;

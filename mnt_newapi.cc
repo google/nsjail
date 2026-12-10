@@ -265,6 +265,10 @@ static bool mountSymlinkAt(mount_t* mpt, int parent_fd, const char* basename) {
 }
 
 static bool mountDynamicContentAt(mount_t* mpt, int root_fd, int parent_fd, const char* basename) {
+	if (root_fd < 0) {
+		LOG_E("Dynamic content staging directory not initialized");
+		return false;
+	}
 	static uint64_t counter = 0;
 	std::string src_rel = ".dyn." + std::to_string(++counter);
 
@@ -635,6 +639,15 @@ bool remountPt(mnt::mount_t& mpt) {
 	return false;
 }
 
+static bool hasDynamicContentMount(const nsj_t* nsj) {
+	for (const auto& proto : nsj->njc.mount()) {
+		if (!proto.is_symlink() && !proto.src_content().empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t>* mounted_mpts) {
 	if (chdir("/") == -1) {
 		PLOG_E("chdir('/')");
@@ -700,19 +713,86 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	};
 
 	/*
-	 * A writable directory to stage dynamic-content backing files in. This cannot be a
-	 * dup of root_fd: destdir is now MS_UNBINDABLE, and open_tree(OPEN_TREE_CLONE) on
-	 * anything nested inside an unbindable mount fails, including a single file, so
-	 * dynamic content gets its own detached tmpfs instead of sharing destdir's.
+	 * Stage dynamic-content backing files on an attached private tmpfs nested
+	 * beneath an MS_UNBINDABLE outer shield mount. A detached tmpfs returned by
+	 * fsmount(2) cannot be cloned via open_tree(OPEN_TREE_CLONE) (Linux returns
+	 * EINVAL for anonymous mounts not attached to the mount namespace), and
+	 * files directly inside MS_UNBINDABLE destdir also fail open_tree(). Nesting
+	 * an attached private tmpfs under an MS_UNBINDABLE outer mount prunes both
+	 * from any ancestor recursive bind while allowing single-file open_tree().
 	 */
-	int staging_fd = createDetachedTmpfs(16 * 1024 * 1024);
-	if (staging_fd < 0) {
-		LOG_E("Failed to create dynamic-content staging tmpfs");
-		return nullptr;
-	}
+	std::unique_ptr<std::string> tmpdir;
+	bool tmpdir_mounted = false;
+	int staging_fd = -1;
 	defer {
-		close(staging_fd);
+		if (staging_fd >= 0) {
+			close(staging_fd);
+		}
+		if (tmpdir_mounted && umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
+			PLOG_W("umount2('%s', MNT_DETACH)", tmpdir->c_str());
+		}
 	};
+
+	if (hasDynamicContentMount(nsj)) {
+		tmpdir = mnt::findWorkDir(nsj, "tmp");
+		if (!tmpdir) {
+			return nullptr;
+		}
+
+		int shield_mfd = createDetachedTmpfs(64 * 1024);
+		if (shield_mfd < 0) {
+			LOG_E("Failed to create dynamic-content shield tmpfs");
+			return nullptr;
+		}
+		if (!applyMountFlags(shield_mfd, MS_NOSUID | MS_NODEV | MS_NOEXEC)) {
+			LOG_W("mount_setattr(shield_mfd) failed");
+		}
+		if (util::syscall(__NR_move_mount, (uintptr_t)shield_mfd, (uintptr_t)"",
+			(uintptr_t)AT_FDCWD, (uintptr_t)tmpdir->c_str(),
+			(uintptr_t)MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+			PLOG_E("move_mount(shield_mfd -> '%s')", tmpdir->c_str());
+			close(shield_mfd);
+			return nullptr;
+		}
+		close(shield_mfd);
+		tmpdir_mounted = true;
+
+		if (mount(nullptr, tmpdir->c_str(), nullptr, MS_UNBINDABLE, nullptr) == -1) {
+			PLOG_E("mount('%s', MS_UNBINDABLE)", tmpdir->c_str());
+			return nullptr;
+		}
+
+		const std::string stage_dir = *tmpdir + "/stage";
+		if (mkdir(stage_dir.c_str(), 0700) == -1) {
+			PLOG_E("mkdir('%s', 0700)", stage_dir.c_str());
+			return nullptr;
+		}
+
+		int inner_mfd = createDetachedTmpfs(16 * 1024 * 1024);
+		if (inner_mfd < 0) {
+			LOG_E("Failed to create dynamic-content staging tmpfs");
+			return nullptr;
+		}
+		if (util::syscall(__NR_move_mount, (uintptr_t)inner_mfd, (uintptr_t)"",
+			(uintptr_t)AT_FDCWD, (uintptr_t)stage_dir.c_str(),
+			(uintptr_t)MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+			PLOG_E("move_mount(staging -> '%s')", stage_dir.c_str());
+			close(inner_mfd);
+			return nullptr;
+		}
+		close(inner_mfd);
+
+		if (mount(nullptr, stage_dir.c_str(), nullptr, MS_PRIVATE, nullptr) == -1) {
+			PLOG_E("mount('%s', MS_PRIVATE)", stage_dir.c_str());
+			return nullptr;
+		}
+
+		staging_fd = openat(AT_FDCWD, stage_dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+		if (staging_fd < 0) {
+			PLOG_E("openat('%s')", stage_dir.c_str());
+			return nullptr;
+		}
+	}
 
 	/* Build entire mount tree using fd-relative operations */
 	bool root_overmounted = false;
@@ -779,6 +859,18 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		if (util::syscall(__NR_mount_setattr, (uintptr_t)root_fd, (uintptr_t)"",
 			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&ro_attr, sizeof(ro_attr)) < 0) {
 			PLOG_E("mount_setattr(root_fd, MOUNT_ATTR_RDONLY)");
+			return nullptr;
+		}
+	}
+
+	if (staging_fd >= 0) {
+		close(staging_fd);
+		staging_fd = -1;
+	}
+	if (tmpdir_mounted) {
+		tmpdir_mounted = false;
+		if (umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
+			PLOG_E("umount2('%s', MNT_DETACH)", tmpdir->c_str());
 			return nullptr;
 		}
 	}
