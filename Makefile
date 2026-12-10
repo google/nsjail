@@ -22,9 +22,28 @@ endif
 
 NL3_EXISTS := $(shell pkg-config --exists libnl-route-3.0 && echo yes)
 
+# Hardening flags for the supervisor binary. A flag that some toolchains lack is probed with
+# the compiler that will be used, so those toolchains still build with warnings treated as
+# errors.
+cc_supported = $(shell printf '\043include <string.h>\n\043include <stdio.h>\nint main(){return 0;}\n' \
+	| $(CXX) -x c++ -O2 -Werror $(1) -fsyntax-only - >/dev/null 2>&1 && echo $(1))
+
+HARDEN_CXXFLAGS += -fstack-protector-strong
+HARDEN_CXXFLAGS += $(call cc_supported,-fstack-clash-protection)
+HARDEN_CXXFLAGS += -D_GLIBCXX_ASSERTIONS
+HARDEN_CXXFLAGS += $(call cc_supported,-ftrivial-auto-var-init=zero)
+# FORTIFY: level 3 where the compiler takes it, else level 2, else nothing. A toolchain that
+# already defines it, or defines it again after the command line, fails the probe under
+# warnings treated as errors and keeps its own setting.
+FORTIFY_FLAGS := $(if $(call cc_supported,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3), \
+	-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3, \
+	$(if $(call cc_supported,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2), -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2))
+HARDEN_CXXFLAGS += $(FORTIFY_FLAGS)
+
 COMMON_FLAGS += -O2 -c \
 	-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 \
 	-fPIE \
+	$(HARDEN_CXXFLAGS) \
 	-Wformat -Wformat-security -Wno-format-nonliteral \
 	-Wall -Wextra -Werror \
 	-Ikafel/include
@@ -32,7 +51,7 @@ COMMON_FLAGS += -O2 -c \
 CXXFLAGS += $(USER_DEFINES) $(COMMON_FLAGS) $(PROTOBUF_CFLAGS) -I. \
 	-std=c++20 -fno-exceptions -Wno-unused -Wno-unused-parameter -Wno-c99-designator
 
-LDFLAGS += -pie -Wl,-z,noexecstack -lpthread $(PROTOBUF_LIBS)
+LDFLAGS += -pie -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -lpthread $(PROTOBUF_LIBS)
 
 ifeq ($(NL3_EXISTS), yes)
 	CXXFLAGS += $(shell pkg-config --cflags libnl-route-3.0) -DHAVE_LIBNL3
@@ -156,7 +175,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
 
-.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
+.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity test-build-hardening
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -172,13 +191,19 @@ test-mnt-prefix-env: $(BIN)
 test-mnt-flags: $(BIN)
 	@./tests/mnt_flags_test.sh ./nsjail
 
+# Verifies that the hardening flags reached the linked binary. Exit 77 is a tooling skip.
+test-build-hardening: $(BIN)
+	@./tests/build_hardening.sh ./nsjail '$(HARDEN_CXXFLAGS)'; ret=$$?; \
+	  if [ "$$ret" -eq 77 ]; then echo "SKIP: build hardening test (binutils missing)"; \
+	  elif [ "$$ret" -ne 0 ]; then exit "$$ret"; fi
+
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
 tests/mount_staging_unbindable_test: tests/mount_staging_unbindable_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-build-hardening test-nstun-tcp-capacity
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_flow_limit_test, 0)
