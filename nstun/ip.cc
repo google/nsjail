@@ -1,7 +1,13 @@
 #include "ip.h"
 
+#include <errno.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #include "core.h"
 #include "icmp.h"
@@ -60,6 +66,148 @@ static int skip_ipv6_ext_headers(int next_header, const uint8_t*& ptr, size_t& r
 		rem -= ext_len;
 	}
 	return -1; /* Extension header chain too deep */
+}
+
+/*
+ * Parent-namespace route lookup for a single destination.
+ *
+ * nstun forwards guest traffic through sockets owned by the (privileged)
+ * parent process. If the guest selects a destination that the parent kernel
+ * routes to itself (RTN_LOCAL -- e.g. the host's LAN address or any address
+ * assigned to a parent interface), the parent socket hands the traffic to
+ * services listening on that host
+ * address, even though the guest is only supposed to reach routed (non-local)
+ * destinations. Direct flows must therefore be rejected when the parent
+ * routing table resolves the destination locally. Administrator redirects
+ * and proxy encapsulation use operator-chosen destinations and are exempt;
+ * they never reach this check with a guest-selected destination.
+ *
+ * The nstun gateway address itself (ctx->host_ip4/host_ip6) stays reachable:
+ * it is the guest's next hop and may intentionally serve traffic such as DNS,
+ * mirroring the existing ICMP-to-gateway handling in icmp.cc.
+ *
+ * Failure handling: if the kernel cannot answer the query at all (socket or
+ * transport failure) we fail closed. A definitive NLMSG_ERROR answer (e.g.
+ * ENETUNREACH) means the destination is not local, so forwarding proceeds and
+ * fails naturally at connect()/sendto() time.
+ *
+ * Note the unavoidable TOCTOU window between this lookup and the subsequent
+ * connect()/sendto(): routes are operator-controlled and changes are rare,
+ * and the check runs immediately before flow creation.
+ */
+bool is_blocked_host_local_destination(const Context* ctx, const uint8_t* addr, bool is_ipv6) {
+	if (addr == nullptr) {
+		return true; /* Fail closed */
+	}
+
+	/* The nstun gateway address is the guest's next hop by definition. */
+	if (ctx != nullptr) {
+		if (!is_ipv6) {
+			uint32_t dst4 = 0;
+			memcpy(&dst4, addr, sizeof(dst4));
+			if (ctx->host_ip4 != 0 && dst4 == ctx->host_ip4) {
+				return false;
+			}
+		} else {
+			struct in6_addr host6 = {};
+			memcpy(&host6, ctx->host_ip6, IPV6_ADDR_LEN);
+			if (!IN6_IS_ADDR_UNSPECIFIED(&host6) &&
+			    memcmp(addr, ctx->host_ip6, IPV6_ADDR_LEN) == 0) {
+				return false;
+			}
+		}
+	}
+
+	const size_t addr_len = is_ipv6 ? IPV6_ADDR_LEN : sizeof(uint32_t);
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd == -1) {
+		PLOG_W("socket(AF_NETLINK, NETLINK_ROUTE) for route lookup");
+		return true; /* Fail closed */
+	}
+
+	struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	alignas(struct nlmsghdr) uint8_t reqbuf[NLMSG_SPACE(sizeof(struct rtmsg)) +
+						RTA_SPACE(IPV6_ADDR_LEN)] = {};
+	struct nlmsghdr* nlh = reinterpret_cast<struct nlmsghdr*>(reqbuf);
+	nlh->nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)) + RTA_LENGTH(addr_len);
+	nlh->nlmsg_type = RTM_GETROUTE;
+	nlh->nlmsg_flags = NLM_F_REQUEST;
+	nlh->nlmsg_seq = 1;
+
+	struct rtmsg* rtm = reinterpret_cast<struct rtmsg*>(NLMSG_DATA(nlh));
+	rtm->rtm_family = is_ipv6 ? AF_INET6 : AF_INET;
+	rtm->rtm_dst_len = is_ipv6 ? 128 : 32;
+	rtm->rtm_table = RT_TABLE_UNSPEC;
+
+	struct rtattr* attr =
+	    reinterpret_cast<struct rtattr*>(reqbuf + NLMSG_LENGTH(sizeof(struct rtmsg)));
+	attr->rta_type = RTA_DST;
+	attr->rta_len = RTA_LENGTH(addr_len);
+	memcpy(RTA_DATA(attr), addr, addr_len);
+
+	if (send(fd, reqbuf, nlh->nlmsg_len, 0) != (ssize_t)nlh->nlmsg_len) {
+		PLOG_W("send() RTM_GETROUTE request");
+		close(fd);
+		return true; /* Fail closed */
+	}
+
+	alignas(struct nlmsghdr) uint8_t respbuf[8192] = {};
+	for (;;) {
+		ssize_t len = recv(fd, respbuf, sizeof(respbuf), 0);
+		if (len < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			PLOG_W("recv() RTM_GETROUTE reply");
+			close(fd);
+			return true; /* Fail closed: no answer from the kernel */
+		}
+		for (struct nlmsghdr* rnlh = reinterpret_cast<struct nlmsghdr*>(respbuf);
+		     NLMSG_OK(rnlh, len); rnlh = NLMSG_NEXT(rnlh, len)) {
+			if (rnlh->nlmsg_seq != nlh->nlmsg_seq) {
+				continue;
+			}
+			if (rnlh->nlmsg_type == NLMSG_ERROR) {
+				/* The kernel answered definitively (e.g. ENETUNREACH):
+				 * the destination is not local. */
+				close(fd);
+				return false;
+			}
+			/* The kernel answers RTM_GETROUTE queries with RTM_NEWROUTE. */
+			if (rnlh->nlmsg_type != RTM_NEWROUTE) {
+				continue;
+			}
+			if (rnlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) {
+				close(fd);
+				return true; /* Fail closed on a malformed reply */
+			}
+			const struct rtmsg* rtm2 =
+			    reinterpret_cast<const struct rtmsg*>(NLMSG_DATA(rnlh));
+			if (rtm2->rtm_type == RTN_LOCAL) {
+				close(fd);
+				return true;
+			}
+			int rem = (int)rnlh->nlmsg_len - (int)NLMSG_LENGTH(sizeof(struct rtmsg));
+			for (const struct rtattr* a = reinterpret_cast<const struct rtattr*>(
+				     reinterpret_cast<const uint8_t*>(rtm2) +
+				     NLMSG_ALIGN(sizeof(struct rtmsg)));
+			    RTA_OK(a, rem); RTA_NEXT(a, rem)) {
+				if (a->rta_type == RTA_TABLE &&
+				    a->rta_len >= RTA_LENGTH(sizeof(uint32_t))) {
+					uint32_t table = 0;
+					memcpy(&table, RTA_DATA(a), sizeof(table));
+					if (table == RT_TABLE_LOCAL) {
+						close(fd);
+						return true;
+					}
+				}
+			}
+			close(fd);
+			return false;
+		}
+	}
 }
 
 void handle_ip4(Context* ctx, std::span<const uint8_t> payload) {
