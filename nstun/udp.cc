@@ -18,6 +18,7 @@
 #include "encap.h"
 #include "flow_limit.h"
 #include "icmp.h"
+#include "ip.h"
 #include "logs.h"
 #include "macros.h"
 #include "policy.h"
@@ -488,6 +489,13 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 			    flow->use_socks5 ? 1 : 0, guest_port, tcp_fd,
 			    flow->is_redirected ? " [redirected]" : "");
 		} else {
+			if (!flow->is_redirected &&
+			    is_blocked_host_local_destination(
+				ctx, reinterpret_cast<const uint8_t*>(&ip->daddr), false)) {
+				LOG_W("Dropping UDP flow to parent host-local destination %s:%u",
+				    ip4_to_string(ip->daddr).c_str(), dest_port);
+				return;
+			}
 			int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 			if (fd == -1) {
 				PLOG_E("socket(AF_INET, SOCK_DGRAM) for UDP flow failed");
@@ -990,6 +998,12 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 			    flow->use_socks5 ? 1 : 0, guest_port, tcp_fd,
 			    flow->is_redirected ? " [redirected]" : "");
 		} else {
+			if (!flow->is_redirected &&
+			    is_blocked_host_local_destination(ctx, ip->daddr, true)) {
+				LOG_W("Dropping IPv6 UDP flow to parent host-local destination %s:%u",
+				    ip6_to_string(ip->daddr).c_str(), dest_port);
+				return;
+			}
 			int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 			if (fd == -1) {
 				PLOG_E("socket(AF_INET6, SOCK_DGRAM) for IPv6 UDP flow failed");

@@ -11,6 +11,7 @@
 
 #include "core.h"
 #include "flow_limit.h"
+#include "ip.h"
 #include "logs.h"
 #include "macros.h"
 #include "policy.h"
@@ -220,6 +221,14 @@ void handle_icmp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payl
 					return;
 				}
 
+				if (!rule.has_redirect_ip6 &&
+				    is_blocked_host_local_destination(ctx, ip->daddr, true)) {
+					LOG_W("Dropping ICMPv6 flow to parent host-local "
+					      "destination %s",
+					    ip6_to_string(ip->daddr).c_str());
+					return;
+				}
+
 				int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
 				    IPPROTO_ICMPV6);
 				if (fd == -1) {
@@ -339,6 +348,15 @@ void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payl
 					LOG_W(
 					    "Maximum number of ICMP flows (%zu) reached, dropping",
 					    NSTUN_MAX_FLOWS);
+					return;
+				}
+
+				if (rule.redirect_ip4 == 0 &&
+				    is_blocked_host_local_destination(
+					ctx, reinterpret_cast<const uint8_t*>(&ip->daddr), false)) {
+					LOG_W("Dropping ICMP flow to parent host-local destination "
+					      "%s",
+					    ip4_to_string(ip->daddr).c_str());
 					return;
 				}
 

@@ -256,5 +256,33 @@ int main() {
 		CHECK(dispatch_udp6(&ctx6, unspecified6) == 0);
 	}
 
+	/* Parent host-local destinations must be blocked for direct guest flows:
+	 * the privileged parent socket would otherwise deliver guest traffic to
+	 * services bound to host-owned addresses (RTN_LOCAL). Loopback is local
+	 * on Linux; TEST-NET is not.
+	 * The nstun gateway (next hop) itself remains reachable by design. */
+	{
+		nstun::Context route_ctx{};
+		CHECK(route_ctx.host_ip4 == 0); /* No gateway configured: no exemption */
+
+		uint32_t route_lb4 = parse_ip4("127.0.0.1");
+		CHECK(nstun::is_blocked_host_local_destination(
+		    &route_ctx, reinterpret_cast<const uint8_t*>(&route_lb4), false));
+		uint32_t route_testnet4 = parse_ip4("192.0.2.1");
+		CHECK(!nstun::is_blocked_host_local_destination(
+		    &route_ctx, reinterpret_cast<const uint8_t*>(&route_testnet4), false));
+
+		uint8_t route_lb6[16] = {};
+		CHECK(inet_pton(AF_INET6, "::1", route_lb6) == 1);
+		CHECK(nstun::is_blocked_host_local_destination(&route_ctx, route_lb6, true));
+		uint8_t route_testnet6[16] = {};
+		CHECK(inet_pton(AF_INET6, "2001:db8::1", route_testnet6) == 1);
+		CHECK(!nstun::is_blocked_host_local_destination(&route_ctx, route_testnet6, true));
+
+		route_ctx.host_ip4 = route_lb4;
+		CHECK(!nstun::is_blocked_host_local_destination(
+		    &route_ctx, reinterpret_cast<const uint8_t*>(&route_lb4), false));
+	}
+
 	return 0;
 }

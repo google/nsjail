@@ -17,6 +17,7 @@
 
 #include "encap.h"
 #include "flow_limit.h"
+#include "ip.h"
 #include "logs.h"
 #include "macros.h"
 #include "net_defs.h"
@@ -1175,6 +1176,13 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 			    guest_port, ip4_to_string(rule.redirect_ip4).c_str(),
 			    rule.redirect_port, fd);
 		} else {
+			if (is_blocked_host_local_destination(
+				ctx, reinterpret_cast<const uint8_t*>(&key4.daddr4), false)) {
+				LOG_W("Dropping TCP flow to parent host-local destination %s:%u",
+				    ip4_to_string(key4.daddr4).c_str(), dest_port);
+				close(fd);
+				return;
+			}
 			dest_addr.sin_addr.s_addr = key4.daddr4;
 			dest_addr.sin_port = tcp->dest;
 			LOG_D("New TCP flow guest %u -> host %s:%u (fd=%d)", guest_port,
@@ -1694,6 +1702,13 @@ void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 
 		bool use_proxy = (rule.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
 				  rule.action == NSTUN_ACTION_ENCAP_CONNECT);
+
+		if (!use_proxy && rule.action != NSTUN_ACTION_REDIRECT &&
+		    is_blocked_host_local_destination(ctx, key6.daddr6, true)) {
+			LOG_W("Dropping IPv6 TCP flow to parent host-local destination %s:%u",
+			    ip6_to_string(key6.daddr6).c_str(), dest_port);
+			return;
+		}
 
 		/* Proxy connections always go via an IPv4 socket to the proxy host */
 		int family = use_proxy ? AF_INET : AF_INET6;
