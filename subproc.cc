@@ -531,6 +531,18 @@ pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err) {
 	flags |= (nsj->njc.clone_newuts() ? CLONE_NEWUTS : 0);
 	flags |= (nsj->njc.clone_newcgroup() ? CLONE_NEWCGROUP : 0);
 	flags |= (nsj->njc.clone_newtime() ? CLONE_NEWTIME : 0);
+	if (nsj->njc.clone_newtime()) {
+		/*
+		 * Creating a time namespace alone does not change the clocks:
+		 * without writing offsets to /proc/self/timens_offsets (which
+		 * nsjail does not do), CLOCK_MONOTONIC and CLOCK_BOOTTIME in
+		 * the jail are identical to the host's. Warn so that operators
+		 * do not mistake clone_newtime for uptime hiding.
+		 */
+		LOG_W("clone_newtime creates a time namespace but does not offset "
+		      "CLOCK_MONOTONIC/CLOCK_BOOTTIME (no timens_offsets are "
+		      "written); the host uptime remains visible in the jail");
+	}
 
 	if (nsj->njc.mode() == nsjail::Mode::EXECVE) {
 		const pid_t expected_parent = getppid();
@@ -617,7 +629,7 @@ pid_t cloneProc(uint64_t flags, int exit_signal) {
 	}
 
 	if (flags & CLONE_NEWTIME) {
-		LOG_W("CLONE_NEWTIME reuqested, but it's only supported with the unshare() mode "
+		LOG_W("CLONE_NEWTIME requested, but it's only supported with the unshare() mode "
 		      "(-Me)");
 	}
 
