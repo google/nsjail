@@ -312,6 +312,54 @@ bool initNsFromChild(nsj_t* nsj) {
 		errno = setgroupsErrno;
 		PLOG_D("setgroups(%zu, %s) failed (expected in unprivileged user namespace)",
 		    groups.size(), groupsString.c_str());
+
+		/*
+		 * "deny" in /proc/self/setgroups also prevents clearing the
+		 * supplementary groups inherited from the launcher, so the
+		 * tolerated EPERM above does not mean the group list is empty.
+		 * Verify the post-condition instead of assuming it: fail closed
+		 * if any supplementary group beyond the jail's own primary gid
+		 * survived, as it would otherwise be usable for group-based
+		 * access checks in the jail. A remaining entry equal to the
+		 * primary gid is harmless (normal login sessions carry their
+		 * primary gid in the supplementary list), except when that gid
+		 * is the overflow gid (65534): unmapped launcher groups also
+		 * report as 65534 inside the namespace, so the two cases cannot
+		 * be told apart and we stay fail-closed there.
+		 */
+		const int ngroups = getgroups(0, nullptr);
+		if (ngroups == -1) {
+			PLOG_E("getgroups(0, nullptr)");
+			return false;
+		}
+		if (ngroups > 0) {
+			std::vector<gid_t> remaining(ngroups);
+			if (getgroups(ngroups, remaining.data()) == -1) {
+				PLOG_E("getgroups(%d, ...)", ngroups);
+				return false;
+			}
+			const gid_t primaryGid = (gid_t)nsj->gids[0].inside_id;
+			bool onlyPrimary = primaryGid != 65534;
+			std::string remainingString = "[";
+			for (int i = 0; i < ngroups; i++) {
+				if (remaining[i] != primaryGid) {
+					onlyPrimary = false;
+				}
+				remainingString += std::to_string(remaining[i]);
+				if (i < ngroups - 1) remainingString += ", ";
+			}
+			remainingString += "]";
+			if (!onlyPrimary) {
+				LOG_E("Supplementary groups %s could not be cleared "
+				      "(setgroups denied in the user namespace); refusing to "
+				      "start the jail with the launcher's groups",
+				    remainingString.c_str());
+				return false;
+			}
+			LOG_D("Supplementary groups %s match the jail's primary gid; "
+			      "continuing",
+			    remainingString.c_str());
+		}
 	}
 
 	if (!setResUid(nsj->uids[0].inside_id)) {

@@ -84,7 +84,7 @@ docker run --privileged --rm -it nsjail nsjail --user 99999 --group 99999 --chro
 -N, --disable_clone_newnet     Disable network namespace
 --disable_clone_newuser        Disable user namespace
 --disable_clone_newpid         Disable PID namespace
---enable_clone_newtime         Enable time namespace (kernel >= 5.3)
+--enable_clone_newtime         Enable time namespace (kernel >= 5.3; note: no timens_offsets are written, so CLOCK_MONOTONIC/BOOTTIME match the host)
 
 # Resource Limits
 -t, --time_limit SEC      Wall-time limit in seconds (default: 600)
