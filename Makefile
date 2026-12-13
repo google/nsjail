@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/nstun_tcp_test tests/nstun_network_loop_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/cmdline_mdwe_test tests/unotify_syscall_test tests/unotify_stats_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/nstun_tcp_test tests/nstun_network_loop_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/cmdline_mdwe_test tests/unotify_syscall_test tests/unotify_stats_test tests/seccomp_process_inspection_guest
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -156,7 +156,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
 
-.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
+.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity test-seccomp-process-inspection
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -172,13 +172,21 @@ test-mnt-prefix-env: $(BIN)
 test-mnt-flags: $(BIN)
 	@./tests/mnt_flags_test.sh ./nsjail
 
+test-seccomp-process-inspection: $(BIN) tests/seccomp_process_inspection_guest
+	@./tests/seccomp_process_inspection_test.sh ./nsjail ./tests/seccomp_process_inspection_guest
+
+# The guest runs inside the jail without a chroot, so there is no dynamic
+# loader available: it must be statically linked.
+tests/seccomp_process_inspection_guest: tests/seccomp_process_inspection_guest.c
+	$(CC) -static -O2 -Wall -o $@ $<
+
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
 tests/mount_staging_unbindable_test: tests/mount_staging_unbindable_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity test-seccomp-process-inspection
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_flow_limit_test, 0)
