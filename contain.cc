@@ -319,13 +319,24 @@ static bool containValidateDefaultStdioFds(nsj_t* nsj) {
 
 		struct stat st;
 		if (TEMP_FAILURE_RETRY(fstat(fd, &st)) == -1) {
-			if (errno == EBADF) {
-				continue;
+			if (errno != EBADF) {
+				PLOG_E("fstat(fd=%d)", fd);
+				return false;
 			}
-			PLOG_E("fstat(fd=%d)", fd);
-			return false;
-		}
-		if (S_ISDIR(st.st_mode)) {
+			int devnull = TEMP_FAILURE_RETRY(open("/dev/null", O_RDWR));
+			if (devnull == -1) {
+				PLOG_E("open('/dev/null') to replace closed stdio fd=%d", fd);
+				return false;
+			}
+			if (devnull != fd && TEMP_FAILURE_RETRY(dup2(devnull, fd)) == -1) {
+				PLOG_E("dup2(devnull, %d)", fd);
+				close(devnull);
+				return false;
+			}
+			if (devnull != fd) {
+				close(devnull);
+			}
+		} else if (S_ISDIR(st.st_mode)) {
 			LOG_E("Default stdio fd=%d is a directory. Refusing to pass a directory fd "
 			      "into the sandbox; use --pass_fd=%d to pass it explicitly",
 			    fd, fd);
