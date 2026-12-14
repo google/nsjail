@@ -8,6 +8,7 @@
 
 #include <span>
 
+#include "byte_reader.h"
 #include "core.h"
 #include "icmp.h"
 #include "ip.h"
@@ -46,18 +47,24 @@ bool send_to_guest_v(
 }
 
 void handle_tun_frame(Context* ctx, const uint8_t* buf, size_t len) {
-	if (len < 1) {
+	if (buf == nullptr) {
 		return;
 	}
 
-	uint8_t version = buf[0] >> 4;
+	ByteReader reader(std::span<const uint8_t>(buf, len));
+	uint8_t first_byte = 0;
+	if (!reader.peek_u8(&first_byte)) {
+		return;
+	}
+
+	uint8_t version = first_byte >> 4;
 
 	switch (version) {
 	case 4:
-		handle_ip4(ctx, std::span(buf, len));
+		handle_ip4(ctx, reader.rest());
 		break;
 	case 6:
-		handle_ip6(ctx, std::span(buf, len));
+		handle_ip6(ctx, reader.rest());
 		break;
 	default:
 		LOG_D("Unknown IP version: %u", version);
