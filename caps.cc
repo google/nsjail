@@ -190,6 +190,14 @@ static bool setInheritable(CapData* cap_data, unsigned int cap) {
 	return true;
 }
 
+static bool setEffective(CapData* cap_data, unsigned int cap) {
+	if (capEntry(*cap_data, cap) == nullptr) {
+		return false;
+	}
+	(*cap_data)[CAP_TO_INDEX(cap)].effective |= CAP_TO_MASK(cap);
+	return true;
+}
+
 #if !defined(PR_CAP_AMBIENT)
 #define PR_CAP_AMBIENT 47
 #define PR_CAP_AMBIENT_RAISE 2
@@ -218,10 +226,10 @@ static bool initNsKeepCaps(CapData* cap_data) {
 		}
 		if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, (unsigned long)i.val, 0UL, 0UL) ==
 		    -1) {
-			PLOG_W("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, %s)", i.name);
-		} else {
-			util::StrAppend(&dbgmsg2, " %s", i.name);
+			PLOG_E("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, %s)", i.name);
+			return false;
 		}
+		util::StrAppend(&dbgmsg2, " %s", i.name);
 	}
 	LOG_D("Added the following capabilities to the ambient set:%s", dbgmsg2.c_str());
 
@@ -278,6 +286,12 @@ bool initNs(nsj_t* nsj) {
 	 * bounding set. We need to have CAP_SETPCAP to do that now
 	 */
 	dbgmsg.clear();
+	if (!getEffective(cap_data, CAP_SETPCAP) && getPermitted(cap_data, CAP_SETPCAP)) {
+		setEffective(&cap_data, CAP_SETPCAP);
+		if (!setCaps(cap_data)) {
+			return false;
+		}
+	}
 	if (getEffective(cap_data, CAP_SETPCAP)) {
 		for (const auto& i : capNames) {
 			if (getInheritable(cap_data, i.val)) {
@@ -296,6 +310,14 @@ bool initNs(nsj_t* nsj) {
 		}
 		LOG_D(
 		    "Dropped the following capabilities from the bounding set:%s", dbgmsg.c_str());
+	} else if (!nsj->njc.keep_caps()) {
+		LOG_E("Bounding set not dropped: CAP_SETPCAP is not available. The sandboxee "
+		      "would keep the launcher's full bounding set, from which file capabilities "
+		      "and setuid-root binaries could re-acquire capabilities. Refusing to start; "
+		      "pass --keep_caps to explicitly accept a full bounding set.");
+		return false;
+	} else {
+		LOG_W("Bounding set not dropped: CAP_SETPCAP is not available (--keep_caps)");
 	}
 
 	/* Make sure inheritable set is preserved across execve via the modified ambient set */

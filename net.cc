@@ -22,6 +22,7 @@
 #include "net.h"
 
 #include <arpa/inet.h>
+#include <charconv>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fib_rules.h>
@@ -794,13 +795,35 @@ static bool ifaceConfig(const std::string& iface, const std::string& ip, const s
 	return true;
 }
 
+static bool parseMask(const std::string& mask_str, int* mask, int max_mask) {
+	if (mask_str.empty() || mask_str.find_first_not_of("0123456789") != std::string::npos) {
+		LOG_E("Invalid netmask (non-numeric or empty): '%s'", mask_str.c_str());
+		return false;
+	}
+	const char* begin = mask_str.c_str();
+	const char* end = begin + mask_str.size();
+	long val;
+	if (std::from_chars(begin, end, val).ec != std::errc()) {
+		LOG_E("Failed to parse netmask: '%s'", mask_str.c_str());
+		return false;
+	}
+	if (val < 0 || val > max_mask) {
+		LOG_E("Netmask out of range [0, %d]: %ld", max_mask, val);
+		return false;
+	}
+	*mask = val;
+	return true;
+}
+
 static bool parseIp(const std::string& ip_str, struct in_addr* addr, int* mask) {
 	size_t slash = ip_str.find('/');
 	std::string ip = ip_str;
 	*mask = 32;
 	if (slash != std::string::npos) {
 		ip = ip_str.substr(0, slash);
-		*mask = std::stoi(ip_str.substr(slash + 1));
+		if (!parseMask(ip_str.substr(slash + 1), mask, 32)) {
+			return false;
+		}
 	}
 	return inet_pton(AF_INET, ip.c_str(), addr) == 1;
 }
@@ -811,7 +834,9 @@ static bool parseIp6(const std::string& ip_str, struct in6_addr* addr, int* mask
 	*mask = 128;
 	if (slash != std::string::npos) {
 		ip = ip_str.substr(0, slash);
-		*mask = std::stoi(ip_str.substr(slash + 1));
+		if (!parseMask(ip_str.substr(slash + 1), mask, 128)) {
+			return false;
+		}
 	}
 	return inet_pton(AF_INET6, ip.c_str(), addr) == 1;
 }

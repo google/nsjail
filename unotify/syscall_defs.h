@@ -214,6 +214,53 @@ static constexpr SyscallDef kTracedSyscalls[] = {
 	{__NR_faccessat2, "faccessat2", "faccessat2", SyscallCategory::FS,
 	    {A::DIRFD, A::PATH, A::ACCESS, A::SKIP, A::SKIP, A::SKIP}},
 #endif /* __NR_faccessat2 */
+#ifdef __NR_mount
+	{__NR_mount, "mount", "mount", SyscallCategory::FS,
+	    {A::PATH, A::PATH, A::SKIP, A::FLAGS, A::SKIP, A::SKIP}},
+#endif /* __NR_mount */
+#ifdef __NR_umount2
+	{__NR_umount2, "umount2", "umount2", SyscallCategory::FS,
+	    {A::PATH, A::FLAGS, A::SKIP, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_umount2 */
+#ifdef __NR_fchmod
+	{__NR_fchmod, "fchmod", "fchmod", SyscallCategory::FS,
+	    {A::FD, A::OCTAL, A::SKIP, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_fchmod */
+#ifdef __NR_fchown
+	{__NR_fchown, "fchown", "fchown", SyscallCategory::FS,
+	    {A::FD, A::UID, A::GID, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_fchown */
+#ifdef __NR_ftruncate
+	{__NR_ftruncate, "ftruncate", "ftruncate", SyscallCategory::FS,
+	    {A::FD, A::IFLAGS, A::SKIP, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_ftruncate */
+	/*
+	 * The new mount API never goes through mount(2): fsopen/fsmount set up
+	 * the filesystem context, open_tree/move_mount attach it, and
+	 * mount_setattr reconfigures it. Without these entries a mount made
+	 * through the new API is never observed, although it performs exactly
+	 * the operations the mount(2) entry traces.
+	 */
+#ifdef __NR_fsopen
+	{__NR_fsopen, "fsopen", "fsopen", SyscallCategory::FS,
+	    {A::PATH, A::FLAGS, A::SKIP, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_fsopen */
+#ifdef __NR_fsmount
+	{__NR_fsmount, "fsmount", "fsmount", SyscallCategory::FS,
+	    {A::FD, A::FLAGS, A::IFLAGS, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_fsmount */
+#ifdef __NR_open_tree
+	{__NR_open_tree, "open_tree", "open_tree", SyscallCategory::FS,
+	    {A::DIRFD, A::PATH, A::FLAGS, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_open_tree */
+#ifdef __NR_move_mount
+	{__NR_move_mount, "move_mount", "move_mount", SyscallCategory::FS,
+	    {A::DIRFD, A::PATH, A::DIRFD, A::PATH, A::FLAGS, A::SKIP}},
+#endif /* __NR_move_mount */
+#ifdef __NR_mount_setattr
+	{__NR_mount_setattr, "mount_setattr", "mount_setattr", SyscallCategory::FS,
+	    {A::DIRFD, A::PATH, A::FLAGS, A::SKIP, A::SKIP, A::SKIP}},
+#endif /* __NR_mount_setattr */
 #ifdef __NR_fchmodat
 	{__NR_fchmodat, "fchmodat", "fchmodat", SyscallCategory::FS,
 	    {A::DIRFD, A::PATH, A::OCTAL, A::SKIP, A::SKIP, A::SKIP}},
