@@ -418,12 +418,8 @@ static void rndInitThread(void) {
 	}
 	int fd = TEMP_FAILURE_RETRY(open("/dev/urandom", O_RDONLY | O_CLOEXEC));
 	if (fd == -1) {
-		PLOG_D("Couldn't open /dev/urandom for reading. Using gettimeofday "
-		       "fall-back");
-		struct timeval tv;
-		gettimeofday(&tv, NULL);
-		rndX = tv.tv_usec + ((uint64_t)tv.tv_sec << 32);
-		return;
+		PLOG_F("Couldn't open /dev/urandom for reading");
+		return; /* unreachable, PLOG_F exits */
 	}
 	if (readFromFd(fd, (uint8_t*)&rndX, sizeof(rndX)) != sizeof(rndX)) {
 		PLOG_F("Couldn't read '%zu' bytes from /dev/urandom", sizeof(rndX));
