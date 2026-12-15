@@ -227,7 +227,8 @@ static bool pipeTraffic(nsj_t* nsj, int listenfd) {
 				close(nsj->pipes[pipe_no].sock_fd);
 				close(nsj->pipes[pipe_no].pipe_in);
 				close(nsj->pipes[pipe_no].pipe_out);
-				if (nsj->pipes[pipe_no].pid > 0) {
+				if (nsj->pipes[pipe_no].pid > 0 &&
+				    nsj->pids.find(nsj->pipes[pipe_no].pid) != nsj->pids.end()) {
 					kill(nsj->pipes[pipe_no].pid, SIGKILL);
 				}
 				nsj->pipes[pipe_no] = {};
@@ -264,13 +265,13 @@ static int listenMode(nsj_t* nsj) {
 			if (connfd >= 0) {
 				int in[2];
 				int out[2];
-				if (pipe(in) != 0) {
-					PLOG_E("pipe");
+				if (pipe2(in, O_CLOEXEC) != 0) {
+					PLOG_E("pipe2");
 					close(connfd);
 					continue;
 				}
-				if (pipe(out) != 0) {
-					PLOG_E("pipe");
+				if (pipe2(out, O_CLOEXEC) != 0) {
+					PLOG_E("pipe2");
 					close(in[0]);
 					close(in[1]);
 					close(connfd);
