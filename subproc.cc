@@ -301,7 +301,15 @@ static void removeProc(nsj_t* nsj, pid_t pid) {
 	LOG_D("Removed pid=%d from the queue (IP:'%s', start time:'%s')", pid, p.remote_txt.c_str(),
 	    util::timeToStr(p.start).c_str());
 
-	close(p.pid_syscall_fd);
+	for (auto& pipe : nsj->pipes) {
+		if (pipe.pid == pid) {
+			pipe.pid = -1;
+		}
+	}
+
+	if (p.pid_syscall_fd >= 0) {
+		close(p.pid_syscall_fd);
+	}
 	nsj->pids.erase(pid);
 }
 
