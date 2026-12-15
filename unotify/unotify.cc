@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "logs.h"
+#include "missing_defs.h"
 #include "unotify/record.h"
 #include "unotify/stats.h"
 #include "unotify/syscall.h"
@@ -123,8 +124,36 @@ static void threadMain() {
 
 		LOG_D("Received seccomp notification for syscall %d", req.data.nr);
 
+		/*
+		 * Validate the notification before touching /proc/<pid> or the tracee's
+		 * memory. A target that already exited (and whose PID may have been
+		 * recycled) must not make the supervisor read another process' memory
+		 * or resolve paths inside another process' root.
+		 */
+		if (!isTargetAlive(unotif_fd, req.id)) {
+			continue;
+		}
+
+		/*
+		 * Pin the tracee with a pidfd for the duration of the decode. The
+		 * descriptor is opened while the notification is known to be valid,
+		 * so it refers to the task that made the syscall; as long as it is
+		 * not readable that task is alive and /proc/<pid>/... plus
+		 * process_vm_readv() cannot hit a recycled PID. If pidfd_open() is
+		 * unavailable the decode still runs between the two
+		 * SECCOMP_IOCTL_NOTIF_ID_VALID checks below.
+		 */
+		int tracee_pidfd = (int)util::syscall(__NR_pidfd_open, (uintptr_t)req.pid, 0);
+		if (tracee_pidfd >= 0 && !isTargetAlive(unotif_fd, req.id)) {
+			close(tracee_pidfd);
+			continue;
+		}
+
 		SyscallRecord rec;
-		parseSyscall(&req, &rec);
+		parseSyscall(&req, &rec, tracee_pidfd);
+		if (tracee_pidfd >= 0) {
+			close(tracee_pidfd);
+		}
 		if (!isTargetAlive(unotif_fd, req.id)) {
 			continue;
 		}
