@@ -458,6 +458,34 @@ struct mount_attr {
 #define AT_EMPTY_PATH 0x1000
 #endif
 
+/*
+ * AT_NO_AUTOMOUNT suppresses automount traversal during path resolution
+ * (Linux >= 2.6.18). Some distro headers may not define it.
+ */
+#if !defined(AT_NO_AUTOMOUNT)
+#define AT_NO_AUTOMOUNT 0x800
+#endif
+
+/*
+ * openat2(2), struct open_how and the RESOLVE_* flags (Linux >= 5.6, from
+ * <linux/openat2.h>). If the header is absent, provide all of them together.
+ */
+#if !defined(__NR_openat2)
+#define __NR_openat2 437
+#endif
+#if !defined(RESOLVE_IN_ROOT)
+#define RESOLVE_IN_ROOT 0x10
+#define RESOLVE_NO_MAGICLINKS 0x02
+struct open_how {
+	__u64 flags;
+	__u64 mode;
+	__u64 resolve;
+};
+#endif
+#if !defined(RESOLVE_NO_MAGICLINKS)
+#define RESOLVE_NO_MAGICLINKS 0x02
+#endif
+
 #if !defined(AT_RECURSIVE)
 #define AT_RECURSIVE 0x8000
 #endif

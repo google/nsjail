@@ -11,9 +11,11 @@
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -299,11 +301,90 @@ static void testOpenHow() {
 }
 #endif /* defined(__NR_openat2) */
 
+static void testJailRootSymlinkEscape() {
+	/*
+	 * getStatInfoInJail() must resolve every component inside the jail root.
+	 * A symlink inside the jail that points at the host root (or a relative
+	 * path above the jail root) must never make the lookup report a host file.
+	 */
+	char root_tmpl[] = "/tmp/nsjail-jail-root.XXXXXX";
+	char* root = mkdtemp(root_tmpl);
+	if (root == nullptr) {
+		perror("mkdtemp");
+		_exit(1);
+	}
+	const std::string root_str(root);
+	mkdir((root_str + "/sub").c_str(), 0755);
+	int fd = open((root_str + "/inside.txt").c_str(), O_CREAT | O_WRONLY, 0644);
+	if (fd >= 0) {
+		close(fd);
+	}
+	symlink("/", (root_str + "/sub/escape").c_str());
+	symlink("../../etc/passwd", (root_str + "/sub/out").c_str());
+	mkfifo((root_str + "/pipe").c_str(), 0644);
+
+	int root_fd = open(root_str.c_str(), O_PATH | O_CLOEXEC | O_DIRECTORY);
+	EXPECT(root_fd >= 0);
+
+	/* Positive controls: plain file, directory and final symlink. */
+	EXPECT(
+	    unotify::getStatInfoInJail(root_fd, "/inside.txt") == unotify::Stat_Path_Type_REGULAR);
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/sub") == unotify::Stat_Path_Type_DIR);
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/sub/out") == unotify::Stat_Path_Type_LINK);
+
+	/* The jail root itself, with redundant slashes and trailing slashes. */
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/") == unotify::Stat_Path_Type_DIR);
+	EXPECT(unotify::getStatInfoInJail(root_fd, "//") == unotify::Stat_Path_Type_DIR);
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/sub/") == unotify::Stat_Path_Type_DIR);
+
+	/*
+	 * A FIFO inside the jail is reported by type and never opened, so a
+	 * malicious FIFO cannot block the supervisor thread.
+	 */
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/pipe") == unotify::Stat_Path_Type_FIFO);
+
+	/* The escapes: /etc/passwd exists on the host but not inside the root. */
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/sub/escape/etc/passwd") ==
+	       unotify::Stat_Path_Type_NONEXISTENT);
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/sub/out") != unotify::Stat_Path_Type_REGULAR);
+	EXPECT(unotify::getStatInfoInJail(root_fd, "/../../etc/passwd") ==
+	       unotify::Stat_Path_Type_NONEXISTENT);
+
+	close(root_fd);
+	unlink((root_str + "/pipe").c_str());
+	unlink((root_str + "/sub/escape").c_str());
+	unlink((root_str + "/sub/out").c_str());
+	unlink((root_str + "/inside.txt").c_str());
+	rmdir((root_str + "/sub").c_str());
+	rmdir(root);
+}
+
+static void testJailRootResolutionThroughParse() {
+	/*
+	 * End to end through parseSyscall(): the self traced process has the host
+	 * root as its root, so /etc/passwd must still be reported on both sides.
+	 */
+	auto rec = decode(__NR_openat, (uintptr_t)AT_FDCWD, (uintptr_t) "/etc/passwd", O_RDONLY);
+	EXPECT(rec.res.has_path1);
+	EXPECT(rec.res.path1.path == "/etc/passwd");
+	EXPECT(rec.res.path1.jail_type == unotify::Stat_Path_Type_REGULAR);
+	EXPECT(rec.res.path1.main_type == unotify::Stat_Path_Type_REGULAR);
+
+	/* ".." is clamped to the root instead of walking out of it. */
+	auto dotdot =
+	    decode(__NR_openat, (uintptr_t)AT_FDCWD, (uintptr_t) "/../../etc/passwd", O_RDONLY);
+	EXPECT(dotdot.res.has_path1);
+	EXPECT(dotdot.res.path1.path == "/../../etc/passwd");
+	EXPECT(dotdot.res.path1.jail_type == unotify::Stat_Path_Type_REGULAR);
+}
+
 int main() {
 #if defined(__NR_connect)
 	testUnixAbstractMaxLength();
 	testUnixPathnameUnterminated();
 	testUnixPathname();
+	testJailRootSymlinkEscape();
+	testJailRootResolutionThroughParse();
 	testUnixUnnamed();
 	testInet();
 	testInet6();

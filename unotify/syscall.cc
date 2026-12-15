@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/audit.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -21,6 +22,7 @@
 
 #include "logs.h"
 #include "macros.h"
+#include "missing_defs.h"
 #include "unotify/syscall_defs.h"
 #include "util.h"
 
@@ -37,8 +39,40 @@ constexpr size_t kMaxPathLen = 4096;
  * only dst.first(<returned value>) holds data supplied by the tracee; callers must not decode
  * anything past that.
  */
+/*
+ * Tracee pinning, set for the duration of parseSyscall().
+ *
+ * g_tracee_pidfd (>= 0) is a pidfd opened while the notification was still
+ * valid, so it refers to the exact task that made the syscall. It stays
+ * readable-pending until that task exits, which makes it a reliable liveness
+ * check that is immune to PID recycling: as long as it is not readable the
+ * pid passed to /proc/<pid>/... and process_vm_readv() cannot have been
+ * reused. -1 disables the pin.
+ */
+static int g_tracee_pidfd = -1;
+static bool g_tracee_dead = false;
+
+static bool traceeAlive() {
+	if (g_tracee_pidfd < 0) {
+		return true;
+	}
+	struct pollfd pfd = {.fd = g_tracee_pidfd, .events = POLLIN, .revents = 0};
+	if (poll(&pfd, 1, 0) == -1) {
+		g_tracee_dead = true;
+		return false;
+	}
+	if (pfd.revents & POLLIN) {
+		g_tracee_dead = true;
+		return false;
+	}
+	return true;
+}
+
 static size_t readTraceeMem(pid_t pid, uint64_t addr, std::span<std::byte> dst) {
 	if (addr == 0 || dst.empty()) {
+		return 0;
+	}
+	if (!traceeAlive()) {
 		return 0;
 	}
 	struct iovec local = {dst.data(), dst.size()};
@@ -55,12 +89,23 @@ static std::string bytesToString(std::span<const std::byte> bytes) {
 }
 
 static std::string getSocketType(pid_t pid, int target_fd) {
-	int pidfd = syscall(__NR_pidfd_open, pid, 0);
-	if (pidfd < 0) {
-		return "";
+	int pidfd = -1;
+	bool close_pidfd = false;
+	if (g_tracee_pidfd >= 0) {
+		/* Reuse the pinned descriptor: it refers to the task that made the
+		 * syscall even if the PID has been recycled since. */
+		pidfd = g_tracee_pidfd;
+	} else {
+		pidfd = syscall(__NR_pidfd_open, pid, 0);
+		if (pidfd < 0) {
+			return "";
+		}
+		close_pidfd = true;
 	}
 	int local_fd = syscall(__NR_pidfd_getfd, pidfd, target_fd, 0);
-	close(pidfd);
+	if (close_pidfd) {
+		close(pidfd);
+	}
 	if (local_fd < 0) {
 		return "";
 	}
@@ -158,6 +203,9 @@ static std::string getAbsPath(pid_t pid, int dirfd, const std::string& raw_path)
 		link_path = "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(dirfd);
 	}
 
+	if (!traceeAlive()) {
+		return raw_path;
+	}
 	std::array<char, PATH_MAX> buf;
 	ssize_t len = readlink(link_path.c_str(), buf.data(), buf.size());
 	/* readlink() truncates silently, a result filling the whole buffer might be partial */
@@ -223,11 +271,7 @@ static std::string getAccessMode(int mode) {
 	return acc;
 }
 
-static Stat_Path_Type getStatInfo(const std::string& path) {
-	struct stat st;
-	if (lstat(path.c_str(), &st) == -1) {
-		return Stat_Path_Type_NONEXISTENT;
-	}
+static Stat_Path_Type statToPathType(const struct stat& st) {
 	if (S_ISREG(st.st_mode)) return Stat_Path_Type_REGULAR;
 	if (S_ISDIR(st.st_mode)) return Stat_Path_Type_DIR;
 	if (S_ISCHR(st.st_mode)) return Stat_Path_Type_CHR;
@@ -238,10 +282,141 @@ static Stat_Path_Type getStatInfo(const std::string& path) {
 	return Stat_Path_Type_UNKNOWN;
 }
 
+static Stat_Path_Type getStatInfo(const std::string& path) {
+	struct stat st;
+	/*
+	 * AT_SYMLINK_NOFOLLOW keeps the lstat(2) semantics. AT_NO_AUTOMOUNT is
+	 * needed because the path comes from the sandboxee and is resolved in the
+	 * supervisor's (host) mount namespace: without it, naming a path under an
+	 * autofs mount point would trigger a host-side automount from inside the
+	 * sandbox.
+	 */
+	if (fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	return statToPathType(st);
+}
+
+/*
+ * Opens 'rel' (a jail internal path, no leading slashes) relative to root_fd
+ * without ever escaping that root.
+ *
+ * Preferred: openat2(RESOLVE_IN_ROOT). It follows symlinks but rewrites
+ * absolute symlink targets and ".." so they stay beneath root_fd. An
+ * attacker controlled intermediate symlink inside the jail (e.g.
+ * /tmp/escape -> /) therefore resolves to the jail root, never to the host
+ * root.
+ *
+ * Fallback (openat2 unavailable): walk component by component with
+ * O_NOFOLLOW and reject "." and "..", so no symlink is followed at all and
+ * the walk cannot ascend.
+ */
+static int openInJailRoot(int root_fd, const std::string& rel) {
+	if (rel.empty()) {
+		return TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+	}
+	struct open_how how = {};
+	how.flags = O_PATH | O_CLOEXEC;
+	/*
+	 * RESOLVE_NO_MAGICLINKS is set explicitly: per openat2(2), do not rely
+	 * on RESOLVE_IN_ROOT disabling magic links for us. A jail-internal path
+	 * that traverses a procfs magic link is reported as nonexistent rather
+	 * than resolved, which is conservative but never escapes.
+	 */
+	how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+	int fd = (int)util::syscall(__NR_openat2, (uintptr_t)root_fd, (uintptr_t)rel.c_str(),
+	    (uintptr_t)&how, (uintptr_t)sizeof(how));
+	if (fd >= 0) {
+		return fd;
+	}
+	if (errno != ENOSYS && errno != EINVAL) {
+		return -1;
+	}
+	/*
+	 * openat2() is unavailable: conservative component walk. O_PATH never
+	 * opens the object, so a FIFO or device node on the path cannot block
+	 * the supervisor, and O_NOFOLLOW refuses every symlink component.
+	 */
+	int cur = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+	if (cur == -1) {
+		return -1;
+	}
+	for (const auto& component : util::strSplit(rel, '/')) {
+		if (component.empty()) {
+			continue;
+		}
+		if (component == "." || component == "..") {
+			close(cur);
+			return -1;
+		}
+		int next = TEMP_FAILURE_RETRY(
+		    openat(cur, component.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
+		close(cur);
+		if (next == -1) {
+			return -1;
+		}
+		cur = next;
+	}
+	return cur;
+}
+
+Stat_Path_Type getStatInfoInJail(int root_fd, const std::string& path) {
+	std::string rel(util::stripLeadingSlashes(path.c_str()));
+	while (rel.size() > 1 && rel.back() == '/') {
+		rel.pop_back();
+	}
+	struct stat st;
+	if (rel.empty() || rel == ".") {
+		return fstatat(root_fd, ".", &st, AT_SYMLINK_NOFOLLOW) == 0
+			   ? statToPathType(st)
+			   : Stat_Path_Type_NONEXISTENT;
+	}
+	const size_t last_slash = rel.find_last_of('/');
+	const std::string parent =
+	    (last_slash == std::string::npos) ? "" : rel.substr(0, last_slash);
+	const std::string base =
+	    (last_slash == std::string::npos) ? rel : rel.substr(last_slash + 1);
+	if (base.empty() || base == "." || base == "..") {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	/*
+	 * Resolve the parent first (symlinks inside it are clamped to root_fd),
+	 * then lstat() the final component relative to it. This keeps the
+	 * lstat(2) semantics of the old code without ever resolving a component
+	 * through the host namespace.
+	 */
+	int parent_fd = openInJailRoot(root_fd, parent);
+	if (parent_fd == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	defer {
+		close(parent_fd);
+	};
+	if (fstatat(parent_fd, base.c_str(), &st, AT_SYMLINK_NOFOLLOW) == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	return statToPathType(st);
+}
+
 static void populatePathInfo(pid_t pid, int dirfd, uint64_t addr, PathInfoRecord* out_rec) {
 	std::string raw_path = readStringFromMem(pid, addr);
 	out_rec->path = getAbsPath(pid, dirfd, raw_path);
-	out_rec->jail_type = getStatInfo("/proc/" + std::to_string(pid) + "/root" + out_rec->path);
+	/*
+	 * Resolve the jail side type relative to an O_PATH descriptor for
+	 * /proc/<pid>/root instead of concatenating the path onto the procfs
+	 * magic link: the descriptor pins the tracee root, and
+	 * getStatInfoInJail() clamps every symlink and ".." to it.
+	 */
+	if (traceeAlive()) {
+		int root_fd = TEMP_FAILURE_RETRY(
+		    open(("/proc/" + std::to_string(pid) + "/root").c_str(), O_PATH | O_CLOEXEC));
+		if (root_fd >= 0) {
+			defer {
+				close(root_fd);
+			};
+			out_rec->jail_type = getStatInfoInJail(root_fd, out_rec->path);
+		}
+	}
 	out_rec->main_type = getStatInfo(out_rec->path);
 }
 
@@ -590,7 +765,14 @@ static void decodeSyscallArgs(
 
 /* Public API table-driven syscall name lookup + arg decoding */
 
-void parseSyscall(struct seccomp_notif* req, SyscallRecord* rec) {
+void parseSyscall(struct seccomp_notif* req, SyscallRecord* rec, int tracee_pidfd) {
+	g_tracee_pidfd = tracee_pidfd;
+	g_tracee_dead = false;
+	defer {
+		g_tracee_pidfd = -1;
+		g_tracee_dead = false;
+	};
+
 	int nr = req->data.nr;
 
 	const SyscallDef* def = nullptr;
@@ -608,6 +790,14 @@ void parseSyscall(struct seccomp_notif* req, SyscallRecord* rec) {
 
 	if (def) {
 		decodeSyscallArgs(req, rec, *def);
+	}
+	if (g_tracee_dead) {
+		/*
+		 * The tracee exited while its memory or /proc entries were being
+		 * read: everything collected since then may describe a different
+		 * process. Discard the record.
+		 */
+		*rec = {};
 	}
 }
 
