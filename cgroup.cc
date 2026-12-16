@@ -32,21 +32,23 @@
 
 #include <sstream>
 
+#include "cgroup_mem.h"
 #include "logs.h"
 #include "util.h"
 
 namespace cgroup {
 
-static size_t getMemSwMax(nsj_t* nsj) {
-	size_t memsw_max = nsj->njc.cgroup_mem_memsw_max();
-	if (nsj->njc.cgroup_mem_swap_max() >= (ssize_t)0) {
-		memsw_max = nsj->njc.cgroup_mem_swap_max() + nsj->njc.cgroup_mem_max();
-	}
-	return memsw_max;
+bool validateConfig(nsj_t* nsj, std::string* err) {
+	cgroup_mem::V1Limits limits;
+	return cgroup_mem::resolveV1Limits(nsj->njc.cgroup_mem_max(),
+	    nsj->njc.cgroup_mem_memsw_max(), nsj->njc.cgroup_mem_swap_max(), &limits, err);
 }
 
 static bool needMemoryCgroup(nsj_t* nsj) {
-	return nsj->njc.cgroup_mem_max() != (size_t)0 || getMemSwMax(nsj) != (size_t)0;
+	cgroup_mem::V1Limits limits;
+	return cgroup_mem::resolveV1Limits(nsj->njc.cgroup_mem_max(),
+		   nsj->njc.cgroup_mem_memsw_max(), nsj->njc.cgroup_mem_swap_max(), &limits) &&
+	       limits.enabled;
 }
 
 static bool createCgroup(const std::string& cgroup_path, pid_t pid) {
@@ -77,9 +79,14 @@ static bool addPidToTaskList(const std::string& cgroup_path, pid_t pid) {
 }
 
 static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
-	size_t memsw_max = getMemSwMax(nsj);
-
-	if (nsj->njc.cgroup_mem_max() == (size_t)0 && memsw_max == (size_t)0) {
+	cgroup_mem::V1Limits limits;
+	std::string err;
+	if (!cgroup_mem::resolveV1Limits(nsj->njc.cgroup_mem_max(), nsj->njc.cgroup_mem_memsw_max(),
+		nsj->njc.cgroup_mem_swap_max(), &limits, &err)) {
+		LOG_E("Invalid cgroup v1 memory limits: %s", err.c_str());
+		return false;
+	}
+	if (!limits.enabled) {
 		return true;
 	}
 
@@ -94,24 +101,14 @@ static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
 	RETURN_ON_FAILURE(writeToCgroup(
 	    mem_cgroup_path + "/memory.oom_control", "0", "memory cgroup oom control"));
 
-	size_t mem_max = nsj->njc.cgroup_mem_max();
-	if (mem_max == (size_t)0 && nsj->njc.cgroup_mem_memsw_max() > (size_t)0) {
-		/*
-		 * The kernel rejects memory.memsw.limit_in_bytes below memory.limit_in_bytes,
-		 * which is unlimited here. Default the RAM limit to the memsw value, as
-		 * cgroup2.cc does.
-		 */
-		mem_max = nsj->njc.cgroup_mem_memsw_max();
-	}
-
-	if (mem_max > (size_t)0) {
-		std::string mem_max_str = std::to_string(mem_max);
+	if (limits.has_mem_max) {
+		std::string mem_max_str = std::to_string(limits.mem_max);
 		RETURN_ON_FAILURE(writeToCgroup(mem_cgroup_path + "/memory.limit_in_bytes",
 		    mem_max_str, "memory cgroup max limit"));
 	}
 
-	if (memsw_max > (size_t)0) {
-		std::string mem_memsw_max_str = std::to_string(memsw_max);
+	if (limits.has_memsw_max) {
+		std::string mem_memsw_max_str = std::to_string(limits.memsw_max);
 		RETURN_ON_FAILURE(writeToCgroup(mem_cgroup_path + "/memory.memsw.limit_in_bytes",
 		    mem_memsw_max_str, "memory+Swap cgroup max limit"));
 	}

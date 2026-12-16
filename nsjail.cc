@@ -40,6 +40,7 @@
 #include <memory>
 #include <vector>
 
+#include "cgroup.h"
 #include "cgroup2.h"
 #include "cmdline.h"
 #include "logs.h"
@@ -393,6 +394,12 @@ int main(int argc, char* argv[]) {
 		}
 		if (!cgroup2::setup(nsj.get())) {
 			LOG_E("Couldn't setup parent cgroup (cgroupv2)");
+			return -1;
+		}
+	} else {
+		std::string err;
+		if (!cgroup::validateConfig(nsj.get(), &err)) {
+			LOG_E("Invalid cgroup v1 configuration: %s", err.c_str());
 			return -1;
 		}
 	}

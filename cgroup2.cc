@@ -34,6 +34,7 @@
 
 #include <sstream>
 
+#include "cgroup_mem.h"
 #include "logs.h"
 #include "util.h"
 
@@ -131,18 +132,10 @@ static void removeCgroup(const std::string& cgroup_path) {
 }
 
 static bool needMemoryController(nsj_t* nsj) {
-	/*
-	 * Check if we need 'memory'
-	 * This matches the check in initNsFromParentMem()
-	 */
-	ssize_t swap_max = nsj->njc.cgroup_mem_swap_max();
-	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0) {
-		swap_max = nsj->njc.cgroup_mem_memsw_max() - nsj->njc.cgroup_mem_max();
-	}
-	if (nsj->njc.cgroup_mem_max() == (size_t)0 && swap_max < (ssize_t)0) {
-		return false;
-	}
-	return true;
+	cgroup_mem::V2Limits limits;
+	return cgroup_mem::resolveV2Limits(nsj->njc.cgroup_mem_max(),
+		   nsj->njc.cgroup_mem_memsw_max(), nsj->njc.cgroup_mem_swap_max(), &limits) &&
+	       limits.enabled;
 }
 
 static bool needPidsController(nsj_t* nsj) {
@@ -165,6 +158,14 @@ static bool hasController(const std::string& controllers, const std::string& con
 }
 
 bool setup(nsj_t* nsj) {
+	cgroup_mem::V2Limits mem_limits;
+	std::string err;
+	if (!cgroup_mem::resolveV2Limits(nsj->njc.cgroup_mem_max(), nsj->njc.cgroup_mem_memsw_max(),
+		nsj->njc.cgroup_mem_swap_max(), &mem_limits, &err)) {
+		LOG_E("Invalid cgroup v2 memory limits: %s", err.c_str());
+		return false;
+	}
+
 	/*
 	 * Read from cgroup.subtree_control in the root to see if
 	 * the controllers we need are there.
@@ -176,7 +177,7 @@ bool setup(nsj_t* nsj) {
 		return false;
 	}
 
-	if (needMemoryController(nsj) && !hasController(subtree_control, "memory")) {
+	if (mem_limits.enabled && !hasController(subtree_control, "memory")) {
 		RETURN_ON_FAILURE(enableCgroupSubtree(nsj, "memory", getpid()));
 	}
 	if (needPidsController(nsj) && !hasController(subtree_control, "pids")) {
@@ -204,24 +205,14 @@ bool detectCgroupv2(nsj_t* nsj) {
 }
 
 static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
-	size_t mem_max = nsj->njc.cgroup_mem_max();
-	if (mem_max == (size_t)0 && nsj->njc.cgroup_mem_memsw_max() > (size_t)0) {
-		/*
-		 * cgroup v2 has no combined RAM+swap limit knob (the v1 equivalent is
-		 * memory.memsw.limit_in_bytes). Default the RAM limit to the memsw
-		 * value: otherwise memory.max would stay unwritten and RAM would be
-		 * left unlimited, contradicting the documented "maximum cumulative
-		 * size of RAM + swap".
-		 */
-		mem_max = nsj->njc.cgroup_mem_memsw_max();
+	cgroup_mem::V2Limits limits;
+	std::string err;
+	if (!cgroup_mem::resolveV2Limits(nsj->njc.cgroup_mem_max(), nsj->njc.cgroup_mem_memsw_max(),
+		nsj->njc.cgroup_mem_swap_max(), &limits, &err)) {
+		LOG_E("Invalid cgroup v2 memory limits: %s", err.c_str());
+		return false;
 	}
-
-	ssize_t swap_max = nsj->njc.cgroup_mem_swap_max();
-	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0) {
-		swap_max = nsj->njc.cgroup_mem_memsw_max() - mem_max;
-	}
-
-	if (!needMemoryController(nsj)) {
+	if (!limits.enabled) {
 		return true;
 	}
 
@@ -229,14 +220,14 @@ static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
 	RETURN_ON_FAILURE(createCgroup(cgroup_path, pid));
 	RETURN_ON_FAILURE(addPidToProcList(cgroup_path, pid));
 
-	if (mem_max > (size_t)0) {
+	if (limits.has_mem_max) {
 		RETURN_ON_FAILURE(
-		    writeToCgroup(cgroup_path, "memory.max", std::to_string(mem_max)));
+		    writeToCgroup(cgroup_path, "memory.max", std::to_string(limits.mem_max)));
 	}
 
-	if (swap_max >= (ssize_t)0) {
+	if (limits.has_swap_max) {
 		RETURN_ON_FAILURE(
-		    writeToCgroup(cgroup_path, "memory.swap.max", std::to_string(swap_max)));
+		    writeToCgroup(cgroup_path, "memory.swap.max", std::to_string(limits.swap_max)));
 	}
 
 	return true;

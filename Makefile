@@ -45,7 +45,7 @@ endif
 
 BIN = nsjail
 LIBS = kafel/libkafel.a
-TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/nstun_tcp_test tests/nstun_network_loop_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/cmdline_mdwe_test tests/unotify_syscall_test tests/unotify_stats_test
+TEST_BINS = tests/util_msg_test tests/nstun_buffer_budget_test tests/nstun_flow_limit_test tests/nstun_policy_test tests/nstun_ip_test tests/nstun_udp_peer_test tests/nstun_encap_test tests/nstun_tcp_capacity_test tests/nstun_tcp_test tests/nstun_network_loop_test tests/mount_source_anchor_test tests/mount_staging_unbindable_test tests/mnt_options_test tests/cmdline_mdwe_test tests/cgroup_mem_limits_test tests/unotify_syscall_test tests/unotify_stats_test
 
 # If PASTA_BIN_PATH is not provided in env, dynamically search for it if EMBED_PASTA is requested
 # or fallback to it naturally.
@@ -154,7 +154,10 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --user 1000:1000:1.5 --help > /dev/null, 255)
 	$(call run_test, ./nsjail --rlimit_cpu 1.5 --help > /dev/null, 255)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
+	$(call run_test, ./nsjail --cgroup_mem_swap_max=-2 --help > /dev/null, 255)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
+	$(call run_test, ./nsjail -Mo --cgroup_mem_max=18446744073709551615 --cgroup_mem_swap_max=1 -- /bin/true, 255)
+	$(call run_test, ./nsjail -Mo --cgroup_mem_swap_max=0 -- /bin/true, 255)
 
 .PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
@@ -192,6 +195,7 @@ test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-d
 	$(call run_test, ./tests/mount_staging_unbindable_test, 0)
 	$(call run_test, ./tests/mnt_options_test, 0)
 	$(call run_test, ./tests/cmdline_mdwe_test ./nsjail, 0)
+	$(call run_test, ./tests/cgroup_mem_limits_test ./nsjail, 0)
 	$(call run_test, ./tests/unotify_syscall_test, 0)
 	$(call run_test, ./tests/unotify_stats_test, 0)
 	# --- Basic sanity tests ---
@@ -358,6 +362,9 @@ tests/mnt_options_test: tests/mnt_options_test.cc mnt_options.h
 tests/cmdline_mdwe_test: tests/cmdline_mdwe_test.cc $(filter-out nsjail.o,$(OBJS)) $(LIBS)
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< $(filter-out nsjail.o,$(OBJS)) $(LIBS) -o $@ $(LDFLAGS)
 
+tests/cgroup_mem_limits_test: tests/cgroup_mem_limits_test.cc $(filter-out nsjail.o,$(OBJS)) $(LIBS)
+	$(CXX) $(filter-out -c,$(CXXFLAGS)) $< $(filter-out nsjail.o,$(OBJS)) $(LIBS) -o $@ $(LDFLAGS)
+
 tests/unotify_syscall_test: tests/unotify_syscall_test.cc unotify/syscall.cc unotify/syscall.h unotify/syscall_defs.h unotify/record.h logs.cc util.cc $(SRCS_PB_CXX) $(SRCS_PB_H)
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/unotify_syscall_test.cc unotify/syscall.cc logs.cc util.cc $(SRCS_PB_CXX) -o $@ $(LDFLAGS)
 
@@ -371,9 +378,9 @@ tests/nstun_encap_test: tests/nstun_encap_test.cc nstun/encap.cc nstun/encap.h n
 # DO NOT DELETE THIS LINE -- make depend depends on it.
 
 caps.o: caps.h nsjail.h config.pb.h logs.h macros.h util.h
-cgroup.o: cgroup.h nsjail.h config.pb.h logs.h util.h
-cgroup2.o: cgroup2.h nsjail.h config.pb.h logs.h util.h
-cmdline.o: cmdline.h nsjail.h config.pb.h caps.h config.h logs.h macros.h
+cgroup.o: cgroup.h cgroup_mem.h nsjail.h config.pb.h logs.h util.h
+cgroup2.o: cgroup2.h cgroup_mem.h nsjail.h config.pb.h logs.h util.h
+cmdline.o: cmdline.h nsjail.h config.pb.h caps.h cgroup_mem.h config.h logs.h macros.h
 cmdline.o: mnt.h mnt_newapi.h mnt_options.h user.h util.h
 config.o: config.h nsjail.h config.pb.h caps.h cmdline.h logs.h macros.h
 config.o: mnt.h user.h util.h
@@ -387,7 +394,7 @@ mnt.o: subproc.h util.h
 mnt_legacy.o: mnt_legacy.h mnt.h mnt_options.h nsjail.h config.pb.h logs.h macros.h missing_defs.h util.h
 mnt_newapi.o: mnt_newapi.h mnt.h mnt_options.h nsjail.h config.pb.h logs.h missing_defs.h util.h
 net.o: net.h contain.h nsjail.h config.pb.h logs.h macros.h nstun/nstun.h util.h
-nsjail.o: nsjail.h config.pb.h cgroup2.h cmdline.h logs.h macros.h net.h
+nsjail.o: nsjail.h config.pb.h cgroup.h cgroup2.h cmdline.h logs.h macros.h net.h
 nsjail.o: sandbox.h subproc.h unotify/unotify.h util.h
 pid.o: pid.h nsjail.h config.pb.h logs.h subproc.h
 sandbox.o: sandbox.h nsjail.h config.pb.h subproc.h kafel/include/kafel.h

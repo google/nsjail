@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "caps.h"
+#include "cgroup_mem.h"
 #include "config.h"
 #include "logs.h"
 #include "macros.h"
@@ -1115,6 +1116,11 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 			if (!parseSignedOption("cgroup_mem_swap_max", optarg, &value)) {
 				return nullptr;
 			}
+			if (value < -1) {
+				LOG_E("Invalid value for --cgroup_mem_swap_max: %s (must be >= -1)",
+				    QC(optarg));
+				return nullptr;
+			}
 			nsj->njc.set_cgroup_mem_swap_max(value);
 		} break;
 		case 0x811: {
@@ -1218,13 +1224,11 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	}
 	setupUsers(nsj.get());
 
-	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0 &&
-	    nsj->njc.cgroup_mem_swap_max() >= (ssize_t)0) {
-		LOG_F("cannot set both cgroup_mem_memsw_max and cgroup_mem_swap_max");
-	}
-	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0 &&
-	    nsj->njc.cgroup_mem_memsw_max() < nsj->njc.cgroup_mem_max()) {
-		LOG_F("cgroup_mem_memsw_max cannot be smaller than cgroup_mem_max");
+	std::string cgroup_mem_err;
+	if (!cgroup_mem::validateCommonLimits(nsj->njc.cgroup_mem_max(),
+		nsj->njc.cgroup_mem_memsw_max(), nsj->njc.cgroup_mem_swap_max(), &cgroup_mem_err)) {
+		LOG_E("%s", cgroup_mem_err.c_str());
+		return nullptr;
 	}
 
 	return nsj;

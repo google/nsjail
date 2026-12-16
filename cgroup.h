@@ -25,10 +25,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include <string>
+
 #include "nsjail.h"
 
 namespace cgroup {
 
+bool validateConfig(nsj_t* nsj, std::string* err = nullptr);
 bool initNsFromParent(nsj_t* nsj, pid_t pid);
 bool initNs(void);
 bool initUser(nsj_t* nsj);
