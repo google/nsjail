@@ -85,21 +85,17 @@ namespace newapi {
 static bool applyMountFlags(
     int fd, uintptr_t flags, bool log_error = true, bool recursive = false) {
 	struct mount_attr attr = {};
+	std::string attr_err;
+	uint64_t attr_set = 0;
+	if (!mnt::mountAttrSetFromFlags(flags, &attr_set, &attr_err)) {
+		if (log_error) {
+			LOG_E("mount_setattr(fd=%d): %s", fd, attr_err.c_str());
+		}
+		return false;
+	}
+	attr.attr_set = attr_set;
 
-	if (flags & MS_RDONLY) {
-		attr.attr_set |= MOUNT_ATTR_RDONLY;
-	}
-	if (flags & MS_NOSUID) {
-		attr.attr_set |= MOUNT_ATTR_NOSUID;
-	}
-	if (flags & MS_NODEV) {
-		attr.attr_set |= MOUNT_ATTR_NODEV;
-	}
-	if (flags & MS_NOEXEC) {
-		attr.attr_set |= MOUNT_ATTR_NOEXEC;
-	}
-
-	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t)"",
+	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t) "",
 		(uintptr_t)(AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0)), (uintptr_t)&attr,
 		sizeof(attr)) < 0) {
 		const int saved_errno = errno;
@@ -161,7 +157,7 @@ static bool remountWithLegacyMount(const mount_t& mpt) {
 }
 
 static int createDetachedTmpfs(size_t size) {
-	int fs_fd = util::syscall(__NR_fsopen, (uintptr_t)"tmpfs", (uintptr_t)FSOPEN_CLOEXEC);
+	int fs_fd = util::syscall(__NR_fsopen, (uintptr_t) "tmpfs", (uintptr_t)FSOPEN_CLOEXEC);
 	if (fs_fd < 0) {
 		PLOG_W("fsopen('tmpfs')");
 		return -1;
@@ -172,13 +168,13 @@ static int createDetachedTmpfs(size_t size) {
 
 	const std::string size_str = std::to_string(size);
 	if (util::syscall(__NR_fsconfig, (uintptr_t)fs_fd, (uintptr_t)FSCONFIG_SET_STRING,
-		(uintptr_t)"size", (uintptr_t)size_str.c_str(), (uintptr_t)0) < 0) {
+		(uintptr_t) "size", (uintptr_t)size_str.c_str(), (uintptr_t)0) < 0) {
 		PLOG_W("fsconfig(size=%s)", size_str.c_str());
 		return -1;
 	}
 
 	if (util::syscall(__NR_fsconfig, (uintptr_t)fs_fd, (uintptr_t)FSCONFIG_CMD_CREATE,
-		(uintptr_t)nullptr, (uintptr_t)nullptr, (uintptr_t)0) < 0) {
+		(uintptr_t) nullptr, (uintptr_t) nullptr, (uintptr_t)0) < 0) {
 		PLOG_W("fsconfig(CMD_CREATE)");
 		return -1;
 	}
@@ -204,7 +200,7 @@ static int createFilesystemMount(const mount_t& mpt) {
 
 	if (!mpt.src.empty() && mpt.src != "none") {
 		if (util::syscall(__NR_fsconfig, (uintptr_t)fs_fd, (uintptr_t)FSCONFIG_SET_STRING,
-			(uintptr_t)"source", (uintptr_t)mpt.src.c_str(), (uintptr_t)0) < 0) {
+			(uintptr_t) "source", (uintptr_t)mpt.src.c_str(), (uintptr_t)0) < 0) {
 			PLOG_W("fsconfig(source='%s')", mpt.src.c_str());
 			return -1;
 		}
@@ -229,7 +225,7 @@ static int createFilesystemMount(const mount_t& mpt) {
 			} else {
 				if (util::syscall(__NR_fsconfig, (uintptr_t)fs_fd,
 					(uintptr_t)FSCONFIG_SET_FLAG, (uintptr_t)opt.c_str(),
-					(uintptr_t)nullptr, (uintptr_t)0) < 0) {
+					(uintptr_t) nullptr, (uintptr_t)0) < 0) {
 					PLOG_W("fsconfig(flag='%s')", opt.c_str());
 					return -1;
 				}
@@ -238,7 +234,7 @@ static int createFilesystemMount(const mount_t& mpt) {
 	}
 
 	if (util::syscall(__NR_fsconfig, (uintptr_t)fs_fd, (uintptr_t)FSCONFIG_CMD_CREATE,
-		(uintptr_t)nullptr, (uintptr_t)nullptr, (uintptr_t)0) < 0) {
+		(uintptr_t) nullptr, (uintptr_t) nullptr, (uintptr_t)0) < 0) {
 		PLOG_W("fsconfig(CMD_CREATE)");
 		return -1;
 	}
@@ -295,14 +291,14 @@ static bool mountDynamicContentAt(mount_t* mpt, int root_fd, int parent_fd, cons
 
 	if (!applyMountFlags(mnt_fd, mpt->flags & ~MS_RDONLY)) {
 		LOG_W("Failed to apply mount flags to '%s'", basename);
-		if (mpt->flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC)) {
+		if (mpt->flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW)) {
 			close(mnt_fd);
 			unlinkat(root_fd, src_rel.c_str(), 0);
 			return false;
 		}
 	}
 
-	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t)"", (uintptr_t)parent_fd,
+	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t) "", (uintptr_t)parent_fd,
 		(uintptr_t)basename, (uintptr_t)MOVE_MOUNT_F_EMPTY_PATH) < 0) {
 		PLOG_W("move_mount('%s' -> '%s')", src_rel.c_str(), basename);
 		close(mnt_fd);
@@ -354,7 +350,8 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 			static bool warned = false;
 			if (!warned) {
 				warned = true;
-				LOG_W("open_tree(source fd) failed, falling back to the source path");
+				LOG_W(
+				    "open_tree(source fd) failed, falling back to the source path");
 			}
 			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
 		}
@@ -382,7 +379,8 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 	const uintptr_t early_flags = recursive_ro ? mpt->flags : (mpt->flags & ~MS_RDONLY);
 	if (!applyMountFlags(mnt_fd, early_flags, true, (mpt->flags & MS_REC) != 0)) {
 		LOG_W("Failed to apply mount flags to '%s'", basename);
-		if (recursive_ro || (early_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC))) {
+		if (recursive_ro ||
+		    (early_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW))) {
 			close(mnt_fd);
 			return false;
 		}
@@ -390,15 +388,16 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 	if (recursive_ro && !(original_vfs.f_flag & ST_RDONLY)) {
 		struct mount_attr writable_top = {};
 		writable_top.attr_clr = MOUNT_ATTR_RDONLY;
-		if (util::syscall(__NR_mount_setattr, (uintptr_t)mnt_fd, (uintptr_t)"",
-			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&writable_top, sizeof(writable_top)) < 0) {
+		if (util::syscall(__NR_mount_setattr, (uintptr_t)mnt_fd, (uintptr_t) "",
+			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&writable_top,
+			sizeof(writable_top)) < 0) {
 			PLOG_W("mount_setattr(clear top-level readonly) for '%s'", basename);
 			close(mnt_fd);
 			return false;
 		}
 	}
 
-	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t)"", (uintptr_t)parent_fd,
+	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t) "", (uintptr_t)parent_fd,
 		(uintptr_t)basename, (uintptr_t)MOVE_MOUNT_F_EMPTY_PATH) < 0) {
 		PLOG_W("move_mount('%s' -> '%s')", mpt->src.c_str(), basename);
 		close(mnt_fd);
@@ -471,7 +470,7 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
 		}
 	}
 
-	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t)"", (uintptr_t)parent_fd,
+	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t) "", (uintptr_t)parent_fd,
 		(uintptr_t)basename.c_str(), (uintptr_t)MOVE_MOUNT_F_EMPTY_PATH) < 0) {
 		PLOG_W("move_mount() for '%s'", basename.c_str());
 		close(mnt_fd);
@@ -596,7 +595,7 @@ bool isAvailable() {
 	 * ENOSYS for fsopen(2). EPERM before unshare(CLONE_NEWUSER) is expected
 	 * and still indicates that the syscall is supported.
 	 */
-	int fd = util::syscall(__NR_fsopen, (uintptr_t)"tmpfs", (uintptr_t)FSOPEN_CLOEXEC);
+	int fd = util::syscall(__NR_fsopen, (uintptr_t) "tmpfs", (uintptr_t)FSOPEN_CLOEXEC);
 	if (fd >= 0) {
 		close(fd);
 	} else if (errno == ENOSYS) {
@@ -669,7 +668,7 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	 * Attempting to populate a detached mount tree via move_mount() can fail with EINVAL
 	 * on some kernels (e.g. 6.12) if the target is not yet attached.
 	 */
-	if (util::syscall(__NR_move_mount, (uintptr_t)root_mfd, (uintptr_t)"", (uintptr_t)AT_FDCWD,
+	if (util::syscall(__NR_move_mount, (uintptr_t)root_mfd, (uintptr_t) "", (uintptr_t)AT_FDCWD,
 		(uintptr_t)destdir->c_str(), (uintptr_t)MOVE_MOUNT_F_EMPTY_PATH) < 0) {
 		PLOG_E("move_mount(root_mfd -> '%s')", destdir->c_str());
 		close(root_mfd);
@@ -720,8 +719,8 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		mount_t mpt;
 		if (!prepareMountPoint(proto, &mpt)) {
 			if (proto.mandatory()) {
-				LOG_E("Failed to prepare mandatory mount point: %s",
-				    QC(proto.dst()));
+				LOG_E(
+				    "Failed to prepare mandatory mount point: %s", QC(proto.dst()));
 				return nullptr;
 			}
 			continue;
@@ -776,7 +775,7 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	if (!nsj->is_root_rw && !root_overmounted) {
 		struct mount_attr ro_attr = {};
 		ro_attr.attr_set = MOUNT_ATTR_RDONLY;
-		if (util::syscall(__NR_mount_setattr, (uintptr_t)root_fd, (uintptr_t)"",
+		if (util::syscall(__NR_mount_setattr, (uintptr_t)root_fd, (uintptr_t) "",
 			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&ro_attr, sizeof(ro_attr)) < 0) {
 			PLOG_E("mount_setattr(root_fd, MOUNT_ATTR_RDONLY)");
 			return nullptr;

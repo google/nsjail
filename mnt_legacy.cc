@@ -244,19 +244,13 @@ enum class RestrictSubtreeResult {
     defined(AT_EMPTY_PATH)
 static bool applyMountSetattr(const std::string& path, uintptr_t flags, bool recursive) {
 	struct mount_attr attr = {};
-
-	if (flags & MS_RDONLY) {
-		attr.attr_set |= MOUNT_ATTR_RDONLY;
+	std::string attr_err;
+	uint64_t attr_set = 0;
+	if (!mnt::mountAttrSetFromFlags(flags, &attr_set, &attr_err)) {
+		LOG_D("mount_setattr('%s'): %s", path.c_str(), attr_err.c_str());
+		return false;
 	}
-	if (flags & MS_NOSUID) {
-		attr.attr_set |= MOUNT_ATTR_NOSUID;
-	}
-	if (flags & MS_NODEV) {
-		attr.attr_set |= MOUNT_ATTR_NODEV;
-	}
-	if (flags & MS_NOEXEC) {
-		attr.attr_set |= MOUNT_ATTR_NOEXEC;
-	}
+	attr.attr_set = attr_set;
 
 	unsigned int at_flags = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
 	if (recursive) {
@@ -274,26 +268,20 @@ static bool applyMountSetattr(const std::string& path, uintptr_t flags, bool rec
 
 static bool applyMountSetattrFd(int fd, uintptr_t flags, bool recursive) {
 	struct mount_attr attr = {};
-
-	if (flags & MS_RDONLY) {
-		attr.attr_set |= MOUNT_ATTR_RDONLY;
+	std::string attr_err;
+	uint64_t attr_set = 0;
+	if (!mnt::mountAttrSetFromFlags(flags, &attr_set, &attr_err)) {
+		LOG_D("mount_setattr(fd=%d): %s", fd, attr_err.c_str());
+		return false;
 	}
-	if (flags & MS_NOSUID) {
-		attr.attr_set |= MOUNT_ATTR_NOSUID;
-	}
-	if (flags & MS_NODEV) {
-		attr.attr_set |= MOUNT_ATTR_NODEV;
-	}
-	if (flags & MS_NOEXEC) {
-		attr.attr_set |= MOUNT_ATTR_NOEXEC;
-	}
+	attr.attr_set = attr_set;
 
 	unsigned int at_flags = AT_EMPTY_PATH;
 	if (recursive) {
 		at_flags |= AT_RECURSIVE;
 	}
 
-	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t)"", (uintptr_t)at_flags,
+	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t) "", (uintptr_t)at_flags,
 		(uintptr_t)&attr, sizeof(attr)) < 0) {
 		PLOG_D("mount_setattr(fd=%d, flags=0x%" PRIx64 ", recursive=%d)", fd,
 		    (uint64_t)attr.attr_set, recursive ? 1 : 0);
@@ -342,7 +330,7 @@ static RestrictSubtreeResult restrictSubtreeWithSetattr(int parent_fd, const std
 	if (recursive_ro && !(original_vfs.f_flag & ST_RDONLY)) {
 		struct mount_attr writable_top = {};
 		writable_top.attr_clr = MOUNT_ATTR_RDONLY;
-		if (util::syscall(__NR_mount_setattr, (uintptr_t)mounted_fd, (uintptr_t)"",
+		if (util::syscall(__NR_mount_setattr, (uintptr_t)mounted_fd, (uintptr_t) "",
 			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&writable_top,
 			sizeof(writable_top)) < 0) {
 			PLOG_W("mount_setattr(clear top-level readonly) for %s", QC(dst));
@@ -396,8 +384,7 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 	if (mpt->src_fd >= 0 && !mpt->mpt->is_symlink()) {
 		if (have_proc_self_fd) {
 			srcpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
-			LOG_D("Bind source anchored to fd=%d %s", mpt->src_fd,
-			    QC(mpt->src));
+			LOG_D("Bind source anchored to fd=%d %s", mpt->src_fd, QC(mpt->src));
 		} else {
 			static bool warned = false;
 			if (!warned) {
@@ -740,8 +727,8 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		mount_t mpt;
 		if (!prepareMountPoint(proto, &mpt)) {
 			if (proto.mandatory()) {
-				LOG_E("Failed to prepare mandatory mount point: %s",
-				    QC(proto.dst()));
+				LOG_E(
+				    "Failed to prepare mandatory mount point: %s", QC(proto.dst()));
 				return nullptr;
 			}
 			continue;
