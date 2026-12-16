@@ -27,6 +27,8 @@
 
 #include <string>
 
+#include "missing_defs.h"
+
 namespace mnt {
 
 inline bool isGenericMountOption(const std::string& opt) {
@@ -83,6 +85,50 @@ inline std::string extractGenericMountOptions(const std::string& options, uintpt
 		start = comma + 1;
 	}
 	return fs_opts;
+}
+
+/*
+ * Translates per mount flags into mount_setattr() attr_set bits.
+ *
+ * Fails closed when a requested restriction cannot be expressed with
+ * mount_setattr() on this build. MS_NOSYMFOLLOW needs MOUNT_ATTR_NOSYMFOLLOW
+ * (Linux >= 6.9); dropping it silently would weaken the mount, so the caller
+ * must treat a false return as a failed mount. *attr_set is left untouched on
+ * failure.
+ */
+inline bool mountAttrSetFromFlags(uintptr_t flags, uint64_t* attr_set, std::string* err_msg) {
+	if (attr_set == nullptr) {
+		if (err_msg != nullptr) {
+			*err_msg = "internal error: null attr_set pointer";
+		}
+		return false;
+	}
+	uint64_t set = 0;
+	if (flags & MS_RDONLY) {
+		set |= MOUNT_ATTR_RDONLY;
+	}
+	if (flags & MS_NOSUID) {
+		set |= MOUNT_ATTR_NOSUID;
+	}
+	if (flags & MS_NODEV) {
+		set |= MOUNT_ATTR_NODEV;
+	}
+	if (flags & MS_NOEXEC) {
+		set |= MOUNT_ATTR_NOEXEC;
+	}
+	if (flags & MS_NOSYMFOLLOW) {
+#if defined(MOUNT_ATTR_NOSYMFOLLOW)
+		set |= MOUNT_ATTR_NOSYMFOLLOW;
+#else
+		if (err_msg != nullptr) {
+			*err_msg = "MS_NOSYMFOLLOW cannot be applied: the kernel headers do not "
+				   "provide MOUNT_ATTR_NOSYMFOLLOW";
+		}
+		return false;
+#endif
+	}
+	*attr_set = set;
+	return true;
 }
 
 /*

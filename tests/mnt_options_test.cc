@@ -169,10 +169,61 @@ static void testApplyMountOptionsNonBind() {
 	CHECK(!err.empty());
 }
 
+static void testMountAttrSetFromFlags() {
+	uint64_t attr_set = 0;
+	std::string err;
+
+	/* Every per mount restriction maps to its mount_setattr() bit. */
+	CHECK(mnt::mountAttrSetFromFlags(
+	    MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, &attr_set, &err));
+	CHECK(attr_set ==
+	      (MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC));
+	CHECK(err.empty());
+
+	/* No restriction, no bits. */
+	attr_set = 0xdeadbeef;
+	CHECK(mnt::mountAttrSetFromFlags(0, &attr_set, &err));
+	CHECK(attr_set == 0);
+
+	/* MS_NOSYMFOLLOW is either mapped or refused, never dropped. */
+	attr_set = 0xdeadbeef;
+	err.clear();
+	bool ok = mnt::mountAttrSetFromFlags(MS_NOSYMFOLLOW, &attr_set, &err);
+#if defined(MOUNT_ATTR_NOSYMFOLLOW)
+	CHECK(ok);
+	CHECK(attr_set == MOUNT_ATTR_NOSYMFOLLOW);
+	CHECK(err.empty());
+#else
+	/* This build cannot express the flag, so it must fail closed and leave
+	 * the output untouched. */
+	CHECK(!ok);
+	CHECK(attr_set == 0xdeadbeef);
+	CHECK(!err.empty());
+#endif
+
+	/* Combined with other restrictions the same fail closed rule applies. */
+	attr_set = 0xdeadbeef;
+	err.clear();
+	ok = mnt::mountAttrSetFromFlags(MS_RDONLY | MS_NOSYMFOLLOW, &attr_set, &err);
+#if defined(MOUNT_ATTR_NOSYMFOLLOW)
+	CHECK(ok);
+	CHECK(attr_set == (MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSYMFOLLOW));
+#else
+	CHECK(!ok);
+	CHECK(attr_set == 0xdeadbeef);
+	CHECK(!err.empty());
+#endif
+
+	/* Null output pointer fails closed with a message. */
+	CHECK(!mnt::mountAttrSetFromFlags(MS_RDONLY, nullptr, &err));
+	CHECK(!err.empty());
+}
+
 int main() {
 	testExtractGenericMountOptions();
 	testApplyMountOptionsBind();
 	testApplyMountOptionsNonBind();
+	testMountAttrSetFromFlags();
 	puts("mnt_options_test: passed");
 	return 0;
 }

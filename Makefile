@@ -352,7 +352,7 @@ tests/nstun_ip_test: tests/nstun_ip_test.cc nstun/ip.cc nstun/net_defs.h logs.h
 tests/nstun_udp_peer_test: tests/nstun_udp_peer_test.cc nstun/udp_peer.h nstun/core.h nstun/encap.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/nstun_udp_peer_test.cc -o $@
 
-tests/mnt_options_test: tests/mnt_options_test.cc mnt_options.h
+tests/mnt_options_test: tests/mnt_options_test.cc mnt_options.h missing_defs.h
 	$(CXX) $(filter-out -c,$(CXXFLAGS)) tests/mnt_options_test.cc -o $@
 
 tests/cmdline_mdwe_test: tests/cmdline_mdwe_test.cc $(filter-out nsjail.o,$(OBJS)) $(LIBS)
