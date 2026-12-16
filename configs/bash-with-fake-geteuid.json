@@ -161,7 +161,7 @@
 	],
 	"seccompString": [
 		"ERRNO(1337) { geteuid }\t",
-		"ERRNO(1) { ptrace, sched_setaffinity }\t\t",
+		"ERRNO(1) { ptrace, sched_setaffinity, seccomp }\t\t",
 		"KILL_PROCESS { syslog }\t\t",
 		"ERRNO(38) {",
 		"io_uring_setup,",
