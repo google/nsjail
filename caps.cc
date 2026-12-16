@@ -296,6 +296,8 @@ bool initNs(nsj_t* nsj) {
 		}
 		LOG_D(
 		    "Dropped the following capabilities from the bounding set:%s", dbgmsg.c_str());
+	} else {
+		LOG_W("CAP_SETPCAP is not effective; capability bounding set was not reduced");
 	}
 
 	/* Make sure inheritable set is preserved across execve via the modified ambient set */

@@ -688,7 +688,12 @@ static bool ifaceUp(const char* ifacename) {
 	};
 
 	struct ifreq ifr = {};
-	snprintf(ifr.ifr_name, IF_NAMESIZE, "%s", ifacename);
+	int n = snprintf(ifr.ifr_name, IF_NAMESIZE, "%s", ifacename);
+	if (n >= IF_NAMESIZE) {
+		LOG_E("Interface name '%s' too long (limit %d chars), truncated to '%s'", ifacename,
+		      IF_NAMESIZE - 1, ifr.ifr_name);
+		return false;
+	}
 
 	if (ioctl(sock, SIOCGIFFLAGS, &ifr) == -1) {
 		PLOG_E("ioctl(iface='%s', SIOCGIFFLAGS, IFF_UP)", ifacename);
@@ -729,7 +734,13 @@ static bool ifaceConfig(const std::string& iface, const std::string& ip, const s
 	}
 
 	struct ifreq ifr = {};
-	snprintf(ifr.ifr_name, IF_NAMESIZE, "%s", iface.c_str());
+	int n = snprintf(ifr.ifr_name, IF_NAMESIZE, "%s", iface.c_str());
+	if (n >= IF_NAMESIZE) {
+		LOG_E("Interface name '%s' too long (limit %d chars), truncated to '%s'", iface.c_str(),
+		      IF_NAMESIZE - 1, ifr.ifr_name);
+		close(sock);
+		return false;
+	}
 	struct sockaddr_in* sa = (struct sockaddr_in*)(&ifr.ifr_addr);
 	sa->sin_family = AF_INET;
 	sa->sin_addr = addr;
@@ -781,7 +792,13 @@ static bool ifaceConfig(const std::string& iface, const std::string& ip, const s
 
 	rt.rt_flags = RTF_UP | RTF_GATEWAY;
 	char rt_dev[IF_NAMESIZE];
-	snprintf(rt_dev, sizeof(rt_dev), "%s", iface.c_str());
+	int n = snprintf(rt_dev, sizeof(rt_dev), "%s", iface.c_str());
+	if (n >= (int)sizeof(rt_dev)) {
+		LOG_E("Interface name '%s' too long (limit %d chars), truncated to '%s'", iface.c_str(),
+		      IF_NAMESIZE - 1, rt_dev);
+		close(sock);
+		return false;
+	}
 	rt.rt_dev = rt_dev;
 
 	if (ioctl(sock, SIOCADDRT, &rt) == -1) {
