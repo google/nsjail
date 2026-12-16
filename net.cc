@@ -94,11 +94,11 @@ static int getPastaFd() {
 		return -1;
 	}
 
-	int fd = util::syscall(__NR_memfd_create, (uintptr_t)"nsjail_pasta",
+	int fd = util::syscall(__NR_memfd_create, (uintptr_t) "nsjail_pasta",
 	    MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC);
 	if (fd == -1) {
 		fd = util::syscall(
-		    __NR_memfd_create, (uintptr_t)"nsjail_pasta", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+		    __NR_memfd_create, (uintptr_t) "nsjail_pasta", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	}
 	if (fd == -1) {
 		PLOG_W("Couldn't memfd_create() a file");
@@ -361,7 +361,7 @@ static void pastaProcess(nsj_t* nsj, int pid, int err_pipe) {
 	/* LOG doesn't use STDERR_FILENO so it's fine to use it */
 	int err = 0;
 	if (pasta_fd != -1) {
-		util::syscall(__NR_execveat, pasta_fd, (uintptr_t)"", (uintptr_t)argv.data(),
+		util::syscall(__NR_execveat, pasta_fd, (uintptr_t) "", (uintptr_t)argv.data(),
 		    (uintptr_t)environ, AT_EMPTY_PATH);
 		err = errno;
 		PLOG_W("execveat(pasta_fd=%d, AT_EMPTY_PATH)", pasta_fd);
@@ -624,7 +624,8 @@ int getRecvSocket(const nsj_t* nsj) {
 int acceptConn(int listenfd) {
 	struct sockaddr_in6 cli_addr = {};
 	socklen_t socklen = sizeof(cli_addr);
-	int connfd = accept4(listenfd, (struct sockaddr*)&cli_addr, &socklen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	int connfd =
+	    accept4(listenfd, (struct sockaddr*)&cli_addr, &socklen, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (connfd == -1) {
 		if (errno != EINTR) {
 			PLOG_E("accept(%d)", listenfd);
@@ -646,7 +647,14 @@ const std::string connToText(int fd, bool remote, struct sockaddr_in6* addr_or_n
 		return "[STANDALONE MODE]";
 	}
 
-	struct sockaddr_in6 addr;
+	/*
+	 * getpeername()/getsockname() fill only as many bytes as the address
+	 * family needs (for example sizeof(sa_family_t) for an unnamed AF_UNIX
+	 * socketpair), so the rest of the structure stays uninitialized. Zero it
+	 * first: the bytes used to be printed as a bogus IPv6 address and port in
+	 * the log.
+	 */
+	struct sockaddr_in6 addr = {};
 	socklen_t addrlen = sizeof(addr);
 	if (remote) {
 		if (getpeername(fd, (struct sockaddr*)&addr, &addrlen) == -1) {
@@ -662,6 +670,11 @@ const std::string connToText(int fd, bool remote, struct sockaddr_in6* addr_or_n
 
 	if (addr_or_null) {
 		memcpy(addr_or_null, &addr, sizeof(*addr_or_null));
+	}
+
+	if (addr.sin6_family != AF_INET6) {
+		/* Only IPv6 (including IPv4 mapped) sockets carry an inet address. */
+		return "[unknown]";
 	}
 
 	char addrstr[128];
