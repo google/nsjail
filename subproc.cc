@@ -371,6 +371,21 @@ static void seccompViolation(nsj_t* nsj, siginfo_t* si) {
 	}
 }
 
+/*
+ * Without CLONE_NEWPID, killing the jail's main process leaves the processes it started
+ * running. They're in the jail's process group (contain.cc calls setsid() unless
+ * skip_setsid is set), so signal the whole group. The group id stays reserved while any
+ * member is alive, so this can't hit an unrelated process after the main one was reaped.
+ */
+static void killProcGroup(nsj_t* nsj, pid_t pid, int sig) {
+	if (nsj->njc.clone_newpid()) {
+		return;
+	}
+	if (kill(-pid, sig) == -1 && errno != ESRCH) {
+		PLOG_W("kill(-%d, %d)", pid, sig);
+	}
+}
+
 static int reapProc(nsj_t* nsj, pid_t pid, bool should_wait = false) {
 	int status;
 
@@ -396,6 +411,7 @@ static int reapProc(nsj_t* nsj, pid_t pid, bool should_wait = false) {
 		const auto& p = nsj->pids.find(pid);
 		if (p != nsj->pids.end()) {
 			remote_txt = p->second.remote_txt;
+			killProcGroup(nsj, pid, SIGKILL);
 		}
 
 		if (WIFEXITED(status)) {
@@ -449,8 +465,10 @@ int reapProc(nsj_t* nsj) {
 			 * they're namespaced, and in a stopped state
 			 */
 			kill(pid, SIGCONT);
+			killProcGroup(nsj, pid, SIGCONT);
 			LOG_D("Sent SIGCONT to pid=%d", pid);
 			kill(pid, SIGKILL);
+			killProcGroup(nsj, pid, SIGKILL);
 			LOG_D("Sent SIGKILL to pid=%d", pid);
 		}
 	}
