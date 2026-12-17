@@ -25,15 +25,24 @@
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
-#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include "contain.h"
 #include "logs.h"
 #include "subproc.h"
 
 namespace pid {
 
-bool initNs(nsj_t* nsj) {
+static pid_t sandboxeePid = -1;
+
+static void forwardSignal(int signo) {
+	if (sandboxeePid > 0) {
+		kill(sandboxeePid, signo);
+	}
+}
+
+bool initNs(nsj_t* nsj, pid_t* expected_parent) {
 	if (nsj->njc.mode() != nsjail::Mode::EXECVE) {
 		return true;
 	}
@@ -41,47 +50,57 @@ bool initNs(nsj_t* nsj) {
 		return true;
 	}
 
-	LOG_D("Creating a dummy 'init' process");
-
 	/*
-	 * If -Me is used then we need to create permanent init inside PID ns, otherwise only the
-	 * first clone/fork will work, and the rest will fail with ENOMEM (see 'man pid_namespaces'
-	 * for details on this behavior)
+	 * unshare(CLONE_NEWPID), already called higher up in runChild(), never moves its own
+	 * caller into the new PID namespace - the kernel only places a subsequently *forked*
+	 * child there, as that child's PID 1 (see 'man unshare', NOTES). Without this fork, the
+	 * sandboxed process launched below would silently keep running in the host's PID
+	 * namespace, visible to (and able to signal) other host processes of the same uid.
 	 */
-	pid_t pid = subproc::cloneProc(CLONE_FS, 0);
+	pid_t pid = subproc::cloneProc(CLONE_FS, SIGCHLD);
 	if (pid == -1) {
-		PLOG_E("Couldn't create a dummy init process");
+		PLOG_E("Couldn't fork the sandboxed process into its own PID namespace");
 		return false;
 	}
-	if (pid > 0) {
-		LOG_D("Created a dummy 'init' process with PID=%d", pid);
-		return true;
+	if (pid == 0) {
+		/* We're PID 1 of the new namespace now: continue on to become the sandboxee.
+		 * getppid() returns 0 here - our real parent (the wait wrapper below) lives in
+		 * the ancestor namespace, which a namespace's own PID 1 cannot see at all (see
+		 * 'man pid_namespaces'). Update *expected_parent (threaded down through
+		 * containProc()) so the later containPrepareEnv() re-arm of PR_SET_PDEATHSIG -
+		 * cleared across this fork(2) - checks against our actual new parent instead of
+		 * the stale pre-fork value captured by the top-level EXECVE caller. */
+		*expected_parent = getppid();
+		return contain::setupParentDeathSignal(-1, *expected_parent);
 	}
 
-	if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL) == -1) {
-		PLOG_W("(prctl(PR_SET_PDEATHSIG, SIGKILL) failed");
-	}
-	if (prctl(PR_SET_NAME, "ns-init", 0UL, 0UL, 0UL) == -1) {
-		PLOG_W("(prctl(PR_SET_NAME, 'init') failed");
-	}
-	if (prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) == -1) {
-		PLOG_W("(prctl(PR_SET_DUMPABLE, 0) failed");
-	}
-
-	/* Act sort-a like a init by reaping zombie processes */
+	/*
+	 * We stay behind in the old (host) PID namespace - unavoidable, see above - so act as a
+	 * thin wait()+signal-forwarding wrapper instead of running any of the sandbox itself:
+	 * forward common termination signals to the sandboxee and exit with its status, so an
+	 * external 'kill <nsjail_pid>' or Ctrl-C keeps behaving as it did when this was a single
+	 * process.
+	 */
+	sandboxeePid = pid;
 	struct sigaction sa = {};
-	sa.sa_handler = SIG_DFL;
-	sa.sa_flags = SA_NOCLDWAIT | SA_NOCLDSTOP;
-	sa.sa_restorer = NULL;
+	sa.sa_handler = forwardSignal;
 	sigemptyset(&sa.sa_mask);
-
-	if (sigaction(SIGCHLD, &sa, NULL) == -1) {
-		PLOG_W("Couldn't set sighandler for SIGCHLD");
+	for (int signo : {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2}) {
+		if (sigaction(signo, &sa, NULL) == -1) {
+			PLOG_W("sigaction(%d) failed, won't forward this signal to the sandboxee",
+			    signo);
+		}
 	}
 
-	for (;;) {
-		pause();
+	int status;
+	if (TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)) == -1) {
+		PLOG_E("waitpid() on the sandboxed process failed");
+		_exit(0xff);
 	}
+	if (WIFSIGNALED(status)) {
+		_exit(128 + WTERMSIG(status));
+	}
+	_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 0xff);
 }
 
 }  // namespace pid
