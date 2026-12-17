@@ -189,6 +189,13 @@ static void test_find_end_of_headers() {
 	CHECK(nstun::find_end_of_headers(to_bytes("\r\n\r")) == 0);
 }
 
+static void test_send_socks5_connect_null_addr() {
+	CHECK(nstun::send_socks5_connect(-1, nullptr, htons(80), false) == -1);
+	CHECK(nstun::send_socks5_connect(-1, nullptr, htons(80), true) == -1);
+	CHECK(nstun::send_http_connect(-1, nullptr, htons(80), false) == -1);
+	CHECK(nstun::send_http_connect(-1, nullptr, htons(80), true) == -1);
+}
+
 int main() {
 	test_parse_socks5_auth_reply();
 	test_parse_socks5_connect_reply_ipv4();
@@ -197,5 +204,6 @@ int main() {
 	test_parse_socks5_connect_reply_invalid();
 	test_parse_http_connect_reply();
 	test_find_end_of_headers();
+	test_send_socks5_connect_null_addr();
 	return 0;
 }

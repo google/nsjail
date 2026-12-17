@@ -48,6 +48,17 @@ static ProxyMode proxy_mode_from_action(nstun_action_t action) {
 	}
 }
 
+static constexpr uint8_t kTcpHandshakeFlagMask =
+    NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK | NSTUN_TCP_FLAG_RST | NSTUN_TCP_FLAG_FIN;
+
+static inline bool is_pure_syn(uint8_t flags) {
+	return (flags & kTcpHandshakeFlagMask) == NSTUN_TCP_FLAG_SYN;
+}
+
+static inline bool is_pure_syn_ack(uint8_t flags) {
+	return (flags & kTcpHandshakeFlagMask) == (NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK);
+}
+
 static constexpr size_t HTTP_PROXY_RESPONSE_MAX = 8192;
 
 /* TCP buffer high-water marks */
@@ -512,7 +523,8 @@ bool flush_to_host(Context* ctx, TcpFlow* flow) {
 
 static void handle_socks5_init_host(Context* ctx, TcpFlow* flow, int fd) {
 	socks5_auth_reply buf;
-	ssize_t recv_len = recv(fd, &buf, sizeof(buf) - flow->proxy_rx_buffer.size(), MSG_DONTWAIT);
+	ssize_t recv_len = TEMP_FAILURE_RETRY(
+	    recv(fd, &buf, sizeof(buf) - flow->proxy_rx_buffer.size(), MSG_DONTWAIT));
 	if (recv_len == 0) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
@@ -548,6 +560,8 @@ static void handle_socks5_init_host(Context* ctx, TcpFlow* flow, int fd) {
 
 static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 	socks5_max_buf buf;
+	static_assert(sizeof(buf.data) >= sizeof(socks5_req_domain) + UINT8_MAX + sizeof(uint16_t));
+	static_assert(sizeof(buf.data) >= sizeof(socks5_req6));
 	while (true) {
 		size_t current_len = flow->proxy_rx_buffer.size();
 		size_t expected_len = 4; /* Minimum to find ATYP */
@@ -579,7 +593,8 @@ static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 			break; /* We have enough data */
 		}
 
-		ssize_t recv_len = recv(fd, &buf, expected_len - current_len, MSG_DONTWAIT);
+		ssize_t recv_len =
+		    TEMP_FAILURE_RETRY(recv(fd, &buf, expected_len - current_len, MSG_DONTWAIT));
 		if (recv_len == 0) {
 			tcp_rst_and_destroy(ctx, flow);
 			return;
@@ -615,7 +630,7 @@ static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 
 static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 	uint8_t buf[HTTP_PROXY_RESPONSE_MAX];
-	ssize_t recv_len = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+	ssize_t recv_len = TEMP_FAILURE_RETRY(recv(fd, buf, sizeof(buf), MSG_DONTWAIT));
 	if (recv_len == 0) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
@@ -637,6 +652,11 @@ static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 			return;
 		}
 		return; /* Wait for more data */
+	}
+	if (end_of_headers > HTTP_PROXY_RESPONSE_MAX) {
+		LOG_E("HTTP proxy response headers too long");
+		tcp_rst_and_destroy(ctx, flow);
+		return;
 	}
 
 	if (!nstun::parse_http_connect_reply(rx)) {
@@ -665,10 +685,7 @@ static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 
 static void handle_data_transfer_host(Context* ctx, TcpFlow* flow, int fd) {
 	uint8_t buf[TCP_RECV_BUF_SIZE];
-	ssize_t recv_len;
-	do {
-		recv_len = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-	} while (recv_len < 0 && errno == EINTR);
+	ssize_t recv_len = TEMP_FAILURE_RETRY(recv(fd, buf, sizeof(buf), MSG_DONTWAIT));
 	if (recv_len == 0) {
 		handle_host_tcp_data_eof(ctx, flow, fd);
 		return;
@@ -749,8 +766,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 	}
 
 	if (flow->state == TcpState::SYN_SENT) {
-		if (!flow->inbound || !(tcp->flags & NSTUN_TCP_FLAG_SYN) ||
-		    !(tcp->flags & NSTUN_TCP_FLAG_ACK)) {
+		if (!flow->inbound || !is_pure_syn_ack(tcp->flags)) {
 			LOG_D("Ignoring packet before the TCP handshake is complete");
 			return;
 		}
@@ -765,7 +781,8 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 		flow->peer_wscale = tcp_parse_wscale(tcp, doff);
 		flow->peer_window = ntohs(tcp->window);
 		flow->dup_ack_count = 0;
-		flow->last_rto_activity = time(NULL);
+		flow->last_active = time(NULL);
+		flow->last_rto_activity = flow->last_active;
 		flow->syn_acked = true;
 
 		tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_ACK);
@@ -781,8 +798,8 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 	if (flow->state == TcpState::ESTABLISHED || flow->state == TcpState::FIN_WAIT_1 ||
 	    flow->state == TcpState::FIN_WAIT_2 || flow->state == TcpState::CLOSE_WAIT) {
 		/* Retransmitted SYN from guest when our SYN-ACK was dropped on tap_fd EAGAIN */
-		if (!flow->inbound && !flow->syn_acked && (tcp->flags & NSTUN_TCP_FLAG_SYN) &&
-		    !(tcp->flags & NSTUN_TCP_FLAG_ACK) && seq + 1 == flow->seq_from_guest) {
+		if (!flow->inbound && !flow->syn_acked && is_pure_syn(tcp->flags) &&
+		    seq + 1 == flow->seq_from_guest) {
 			flow->peer_wscale = tcp_parse_wscale(tcp, doff);
 			flow->peer_window = ntohs(tcp->window);
 			flow->seq_to_guest = flow->ack_from_guest;
@@ -794,9 +811,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 		}
 
 		/* Retransmitted SYN|ACK on inbound flow when our 3rd-handshake ACK was dropped */
-		if (flow->inbound &&
-		    (tcp->flags & (NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK)) ==
-			(NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK) &&
+		if (flow->inbound && is_pure_syn_ack(tcp->flags) &&
 		    seq + 1 == flow->seq_from_guest && ack == flow->ack_from_guest) {
 			flow->peer_window = ntohs(tcp->window);
 			uint32_t saved_seq = flow->seq_to_guest;
@@ -839,6 +854,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 					return;
 				}
 
+				flow->last_active = time(NULL);
 				flow->seq_from_guest += new_data_len;
 				flow->ack_to_guest = flow->seq_from_guest;
 
@@ -884,7 +900,8 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 					flow->seq_to_guest = ack;
 				}
 				flow->dup_ack_count = 0;
-				flow->last_rto_activity = time(NULL);
+				flow->last_active = time(NULL);
+				flow->last_rto_activity = flow->last_active;
 				if (!flow->syn_acked) {
 					flow->syn_acked = true;
 					acked_bytes--;
@@ -921,9 +938,14 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 				}
 
 				push_to_guest(ctx, flow);
-			} else if (acked_bytes == 0 &&
+			} else if (acked_bytes == 0 && ack_in_bounds &&
 				   !(tcp->flags & (NSTUN_TCP_FLAG_FIN | NSTUN_TCP_FLAG_SYN |
 						      NSTUN_TCP_FLAG_RST))) {
+				if (flow->syn_acked && flow->host_fd != -1 && !flow->host_eof &&
+				    (flow->state == TcpState::ESTABLISHED ||
+					flow->state == TcpState::CLOSE_WAIT)) {
+					flow->last_active = time(NULL);
+				}
 				if (new_window > old_window) {
 					/* Window update (pure or piggybacked): resume without
 					 * rewinding */
@@ -993,6 +1015,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 				return;
 			}
 			LOG_D("Received FIN from guest");
+			flow->last_active = time(NULL);
 			flow->seq_from_guest++;
 			flow->ack_to_guest = flow->seq_from_guest;
 
@@ -1075,11 +1098,11 @@ static void tcp_do_connect(
 	int ret = connect(fd, addr, addrlen);
 	if (ret == 0) {
 		handle_host_tcp_connected(ctx, flow, fd);
-	} else if (errno == EINPROGRESS) {
-		/* Normal non-blocking result - EPOLLOUT will fire on completion */
+	} else if (errno == EINPROGRESS || errno == EINTR) {
+		/* Non-blocking connect proceeds asynchronously; EPOLLOUT fires on completion */
 	} else {
 		PLOG_E("connect() failed");
-		tcp_destroy_flow(ctx, flow);
+		tcp_rst_and_destroy(ctx, flow);
 	}
 }
 
@@ -1116,16 +1139,14 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 
 	if (it != ctx->ipv4_tcp_flows_by_key.end()) {
 		flow = it->second.get();
-		flow->last_active = time(NULL);
 	} else {
+		if (!is_pure_syn(tcp->flags) || tcp->source == 0 || tcp->dest == 0) {
+			return;
+		}
 		if (flow_limit_reached(ctx->ipv4_tcp_flows_by_key.size(),
 			ctx->ipv6_tcp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
 			LOG_W(
 			    "Maximum number of TCP flows (%zu) reached, dropping", NSTUN_MAX_FLOWS);
-			return;
-		}
-
-		if (!(tcp->flags & NSTUN_TCP_FLAG_SYN)) {
 			return;
 		}
 
@@ -1209,14 +1230,17 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 void handle_host_tcp_connected(Context* ctx, TcpFlow* flow, int fd) {
 	int err = 0;
 	socklen_t errlen = sizeof(err);
-	getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen);
-	if (err != 0) {
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) == -1 || err != 0) {
 		tcp_rst_and_destroy(ctx, flow);
 		return;
 	}
 
 	struct epoll_event ev = {.events = EPOLLIN | EPOLLERR | EPOLLHUP, .data = {.fd = fd}};
-	epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, fd, &ev);
+	if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, fd, &ev) == -1) {
+		PLOG_E("epoll_ctl(EPOLL_CTL_MOD) after connect");
+		tcp_rst_and_destroy(ctx, flow);
+		return;
+	}
 	flow->epoll_out_registered = false;
 
 	switch (flow->proxy_mode) {
@@ -1235,7 +1259,7 @@ void handle_host_tcp_connected(Context* ctx, TcpFlow* flow, int fd) {
 					  : reinterpret_cast<const uint8_t*>(&flow->key4.daddr4);
 		uint16_t port = flow->is_ipv6 ? flow->key6.dport : flow->key4.dport;
 		if (nstun::send_http_connect(fd, addr, port, flow->is_ipv6) < 0) {
-			tcp_destroy_flow(ctx, flow);
+			tcp_rst_and_destroy(ctx, flow);
 			return;
 		}
 		return;
@@ -1245,7 +1269,7 @@ void handle_host_tcp_connected(Context* ctx, TcpFlow* flow, int fd) {
 		flow->state = TcpState::SOCKS5_INIT;
 		if (nstun::send_socks5_greeting(fd) < 0) {
 			PLOG_E("send() SOCKS5 greeting");
-			tcp_destroy_flow(ctx, flow);
+			tcp_rst_and_destroy(ctx, flow);
 			return;
 		}
 		return;
@@ -1426,8 +1450,8 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 	LOG_D("handle_host_tcp_accept listen_fd=%d", listen_fd);
 	struct sockaddr_storage client_ss = {};
 	socklen_t addrlen = sizeof(client_ss);
-	int fd = accept4(
-	    listen_fd, (struct sockaddr*)&client_ss, &addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	int fd = TEMP_FAILURE_RETRY(accept4(
+	    listen_fd, (struct sockaddr*)&client_ss, &addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC));
 	if (fd == -1) {
 		if (errno != EAGAIN && errno != EWOULDBLOCK) {
 			PLOG_E("accept4()");
@@ -1435,35 +1459,46 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 		return;
 	}
 
-	size_t tcp_flow_count =
-	    ctx->ipv4_tcp_flows_by_key.size() + ctx->ipv6_tcp_flows_by_key.size();
-	if (tcp_flow_count >= NSTUN_MAX_FLOWS) {
-		LOG_W("Max TCP flows (%zu) reached, dropping inbound connection", tcp_flow_count);
-		close(fd);
+	bool fd_owned_by_flow = false;
+	defer {
+		if (!fd_owned_by_flow) {
+			close(fd);
+		}
+	};
+
+	if (flow_limit_reached(ctx->ipv4_tcp_flows_by_key.size(), ctx->ipv6_tcp_flows_by_key.size(),
+		NSTUN_MAX_FLOWS)) {
+		LOG_W("Max TCP flows (%zu) reached, dropping inbound connection", NSTUN_MAX_FLOWS);
 		return;
 	}
-
 
 	/*
 	 * A HOST_TO_GUEST listener is created from a REDIRECT rule, but the
 	 * accepted peer still has to pass the ordered HOST_TO_GUEST policy.
-	 * Evaluate the real peer tuple before creating a flow into the guest.
+	 * Validate the peer tuple, resolve the guest/gateway addresses, and
+	 * check for flow-key collisions before registering fd in epoll or
+	 * allocating a TcpFlow.
 	 */
+	FlowKey4 key4 = {};
+	FlowKey6 key6 = {};
 	if (rule.is_ipv6) {
+		if (client_ss.ss_family != AF_INET6 || addrlen < sizeof(struct sockaddr_in6)) {
+			LOG_W("Unexpected peer address family (%u) on IPv6 listener",
+			    client_ss.ss_family);
+			return;
+		}
 		const struct sockaddr_in6* client6 =
 		    reinterpret_cast<const struct sockaddr_in6*>(&client_ss);
 		struct sockaddr_in6 server6 = INIT_SOCKADDR_IN6(AF_INET6);
 		socklen_t servlen6 = sizeof(server6);
 		if (getsockname(fd, (struct sockaddr*)&server6, &servlen6) == -1) {
 			PLOG_E("getsockname() for inbound TCP6");
-			close(fd);
 			return;
 		}
 		if (!rule_matches6(rule, NSTUN_DIR_HOST_TO_GUEST, NSTUN_PROTO_TCP,
 			client6->sin6_addr.s6_addr, server6.sin6_addr.s6_addr,
 			ntohs(client6->sin6_port), ntohs(server6.sin6_port))) {
 			LOG_W("Blocking inbound TCP6 connection outside listener REDIRECT rule");
-			close(fd);
 			return;
 		}
 
@@ -1473,24 +1508,60 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 
 		if (policy.action == NSTUN_ACTION_DROP || policy.action == NSTUN_ACTION_REJECT) {
 			LOG_W("Blocking inbound TCP6 connection by HOST_TO_GUEST policy");
-			close(fd);
+			return;
+		}
+
+		const in6_addr redirect_addr = ip6_from_bytes(rule.redirect_ip6);
+		const bool has_redirect_ip6 = !IN6_IS_ADDR_UNSPECIFIED(&redirect_addr);
+		const uint8_t* target_guest_ip6 =
+		    has_redirect_ip6 ? rule.redirect_ip6 : ctx->guest_ip6;
+		const in6_addr target_guest_addr = ip6_from_bytes(target_guest_ip6);
+		if (IN6_IS_ADDR_UNSPECIFIED(&target_guest_addr)) {
+			LOG_W("Dropping inbound TCP6 connection: guest IPv6 address is "
+			      "unconfigured");
+			return;
+		}
+
+		/* Loopback->gateway rewrite for IPv6: prevent martian drops in guest */
+		uint8_t client_ip6[IPV6_ADDR_LEN];
+		memcpy(client_ip6, &client6->sin6_addr, sizeof(client_ip6));
+		if (IN6_IS_ADDR_LOOPBACK(&client6->sin6_addr)) {
+			const in6_addr gw_addr = ip6_from_bytes(ctx->host_ip6);
+			if (IN6_IS_ADDR_UNSPECIFIED(&gw_addr)) {
+				LOG_W("Dropping inbound loopback TCP6 connection: host IPv6 "
+				      "gateway is unconfigured");
+				return;
+			}
+			memcpy(client_ip6, ctx->host_ip6, sizeof(client_ip6));
+		}
+
+		memcpy(key6.saddr6, target_guest_ip6, sizeof(key6.saddr6));
+		memcpy(key6.daddr6, client_ip6, sizeof(key6.daddr6));
+		key6.sport = rule.redirect_port ? htons(rule.redirect_port) : server6.sin6_port;
+		key6.dport = client6->sin6_port;
+
+		if (ctx->ipv6_tcp_flows_by_key.find(key6) != ctx->ipv6_tcp_flows_by_key.end()) {
+			LOG_W("IPv6 flow already exists");
 			return;
 		}
 	} else {
+		if (client_ss.ss_family != AF_INET || addrlen < sizeof(struct sockaddr_in)) {
+			LOG_W("Unexpected peer address family (%u) on IPv4 listener",
+			    client_ss.ss_family);
+			return;
+		}
 		const struct sockaddr_in* client4 =
 		    reinterpret_cast<const struct sockaddr_in*>(&client_ss);
 		struct sockaddr_in server4 = INIT_SOCKADDR_IN(AF_INET);
 		socklen_t servlen4 = sizeof(server4);
 		if (getsockname(fd, (struct sockaddr*)&server4, &servlen4) == -1) {
 			PLOG_E("getsockname() for inbound TCP");
-			close(fd);
 			return;
 		}
 		if (!rule_matches4(rule, NSTUN_DIR_HOST_TO_GUEST, NSTUN_PROTO_TCP,
 			client4->sin_addr.s_addr, server4.sin_addr.s_addr, ntohs(client4->sin_port),
 			ntohs(server4.sin_port))) {
 			LOG_W("Blocking inbound TCP connection outside listener REDIRECT rule");
-			close(fd);
 			return;
 		}
 
@@ -1500,7 +1571,36 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 
 		if (policy.action == NSTUN_ACTION_DROP || policy.action == NSTUN_ACTION_REJECT) {
 			LOG_W("Blocking inbound TCP connection by HOST_TO_GUEST policy");
-			close(fd);
+			return;
+		}
+
+		const uint32_t target_guest_ip4 =
+		    rule.redirect_ip4 ? rule.redirect_ip4 : ctx->guest_ip4;
+		if (target_guest_ip4 == htonl(INADDR_ANY)) {
+			LOG_W("Dropping inbound TCP connection: guest IPv4 address is "
+			      "unconfigured");
+			return;
+		}
+
+		uint32_t client_ip = client4->sin_addr.s_addr;
+		if (IN_LOOPBACK(ntohl(client_ip))) {
+			if (ctx->host_ip4 == htonl(INADDR_ANY)) {
+				LOG_W("Dropping inbound loopback TCP connection: host IPv4 "
+				      "gateway is unconfigured");
+				return;
+			}
+			client_ip = ctx->host_ip4; /* Prevent martian drops in guest */
+		}
+
+		key4 = {
+		    .saddr4 = target_guest_ip4,
+		    .daddr4 = client_ip,
+		    .sport = rule.redirect_port ? htons(rule.redirect_port) : server4.sin_port,
+		    .dport = client4->sin_port,
+		};
+
+		if (ctx->ipv4_tcp_flows_by_key.find(key4) != ctx->ipv4_tcp_flows_by_key.end()) {
+			LOG_W("Flow already exists");
 			return;
 		}
 	}
@@ -1512,25 +1612,18 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 		PLOG_W("setsockopt(TCP_NODELAY)");
 	}
 
-	TcpFlow* flow;
-	std::unique_ptr<TcpFlow> flow_ptr(new TcpFlow());
-	bool flow_success = false;
-	defer {
-		if (!flow_success) tcp_destroy_flow(ctx, flow);
-	};
-
-	flow = flow_ptr.get();
-	flow->host_fd = fd;
-	flow->is_ipv6 = rule.is_ipv6;
-	flow->host_fd_in_epoll = false;
-
 	struct epoll_event ev = {.events = EPOLLIN | EPOLLERR | EPOLLHUP, .data = {.fd = fd}};
 	if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, fd, &ev) == -1) {
 		PLOG_E("epoll_ctl(EPOLL_CTL_ADD) for host accept");
 		return;
 	}
-	flow->host_fd_in_epoll = true;
 
+	std::unique_ptr<TcpFlow> flow_ptr = std::make_unique<TcpFlow>();
+	TcpFlow* flow = flow_ptr.get();
+	flow->host_fd = fd;
+	fd_owned_by_flow = true;
+	flow->is_ipv6 = rule.is_ipv6;
+	flow->host_fd_in_epoll = true;
 	flow->state = TcpState::SYN_SENT;
 	flow->epoll_out_registered = false;
 	flow->epoll_in_disabled = false;
@@ -1553,34 +1646,6 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 	flow->tx_acked_offset = 0;
 
 	if (rule.is_ipv6) {
-		struct sockaddr_in6* client6 = reinterpret_cast<struct sockaddr_in6*>(&client_ss);
-		struct sockaddr_in6 server6 = INIT_SOCKADDR_IN6(AF_INET6);
-		socklen_t servlen6 = sizeof(server6);
-		getsockname(fd, (struct sockaddr*)&server6, &servlen6);
-
-		/* Loopback→gateway rewrite for IPv6: prevent martian drops in guest */
-		uint8_t client_ip6[IPV6_ADDR_LEN];
-		memcpy(client_ip6, &client6->sin6_addr, sizeof(client_ip6));
-		if (IN6_IS_ADDR_LOOPBACK(&client6->sin6_addr)) {
-			memcpy(client_ip6, ctx->host_ip6, sizeof(client_ip6));
-		}
-
-		FlowKey6 key6 = {};
-		memcpy(key6.saddr6, rule.redirect_ip6, sizeof(key6.saddr6));
-		const in6_addr redirect_addr = ip6_from_bytes(rule.redirect_ip6);
-		bool has_redirect_ip6 = !IN6_IS_ADDR_UNSPECIFIED(&redirect_addr);
-		if (!has_redirect_ip6) {
-			memcpy(key6.saddr6, ctx->guest_ip6, sizeof(key6.saddr6));
-		}
-		memcpy(key6.daddr6, client_ip6, sizeof(key6.daddr6));
-		key6.sport = rule.redirect_port ? htons(rule.redirect_port) : server6.sin6_port;
-		key6.dport = client6->sin6_port;
-
-		if (ctx->ipv6_tcp_flows_by_key.find(key6) != ctx->ipv6_tcp_flows_by_key.end()) {
-			LOG_W("IPv6 flow already exists");
-			return;
-		}
-
 		flow->key6 = key6;
 		ctx->ipv6_tcp_flows_by_key[key6] = std::move(flow_ptr);
 		ctx->flows_by_fd[fd] = flow;
@@ -1593,30 +1658,7 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 		LOG_D("Accepted inbound TCP6 %s:%u -> %s:%u (fd=%d)",
 		    ip6_to_string(key6.daddr6).c_str(), ntohs(key6.dport),
 		    ip6_to_string(key6.saddr6).c_str(), ntohs(key6.sport), fd);
-		flow_success = true;
 	} else {
-		struct sockaddr_in* client4 = reinterpret_cast<struct sockaddr_in*>(&client_ss);
-		struct sockaddr_in server4 = INIT_SOCKADDR_IN(AF_INET);
-		socklen_t servlen4 = sizeof(server4);
-		getsockname(fd, (struct sockaddr*)&server4, &servlen4);
-
-		uint32_t client_ip = client4->sin_addr.s_addr;
-		if (client_ip == htonl(INADDR_LOOPBACK)) {
-			client_ip = ctx->host_ip4; /* Prevent martian drops in guest */
-		}
-
-		FlowKey4 key4 = {
-		    .saddr4 = rule.redirect_ip4 ? rule.redirect_ip4 : ctx->guest_ip4,
-		    .daddr4 = client_ip,
-		    .sport = rule.redirect_port ? htons(rule.redirect_port) : server4.sin_port,
-		    .dport = client4->sin_port,
-		};
-
-		if (ctx->ipv4_tcp_flows_by_key.find(key4) != ctx->ipv4_tcp_flows_by_key.end()) {
-			LOG_W("Flow already exists");
-			return;
-		}
-
 		flow->key4 = key4;
 		ctx->ipv4_tcp_flows_by_key[key4] = std::move(flow_ptr);
 		ctx->flows_by_fd[fd] = flow;
@@ -1630,7 +1672,6 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 		LOG_D("Accepted inbound TCP %s:%u -> %s:%u (fd=%d)",
 		    ip4_to_string(key4.daddr4).c_str(), ntohs(key4.dport),
 		    ip4_to_string(key4.saddr4).c_str(), ntohs(key4.sport), fd);
-		flow_success = true;
 	}
 }
 
@@ -1666,16 +1707,14 @@ void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 
 	if (it != ctx->ipv6_tcp_flows_by_key.end()) {
 		flow = it->second.get();
-		flow->last_active = time(NULL);
 	} else {
+		if (!is_pure_syn(tcp->flags) || tcp->source == 0 || tcp->dest == 0) return;
 		if (flow_limit_reached(ctx->ipv4_tcp_flows_by_key.size(),
 			ctx->ipv6_tcp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
 			LOG_W(
 			    "Maximum number of TCP flows (%zu) reached, dropping", NSTUN_MAX_FLOWS);
 			return;
 		}
-
-		if (!(tcp->flags & NSTUN_TCP_FLAG_SYN)) return;
 
 		uint16_t guest_port = ntohs(tcp->source);
 		uint16_t dest_port = ntohs(tcp->dest);
