@@ -21,10 +21,15 @@
 
 #include "cpu.h"
 
+#include <errno.h>
 #include <inttypes.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -34,6 +39,47 @@
 #include "util.h"
 
 namespace cpu {
+
+#ifndef PR_SET_NO_NEW_PRIVS /* in prctl.h since Linux 3.5 */
+#define PR_SET_NO_NEW_PRIVS 38
+#endif /* PR_SET_NO_NEW_PRIVS */
+
+/*
+ * sched_setaffinity(2) has no notion of a "previous, narrower mask" - it only checks the
+ * requested CPUs against cpu_possible_mask (and, if present, a cpuset cgroup). Since max_cpus
+ * is enforced purely via our own sched_setaffinity() call below and no cpuset cgroup backs it,
+ * the sandboxed process can simply call sched_setaffinity() on itself again, requesting every
+ * host CPU back, undoing the cap we just set. Install a one-syscall seccomp-bpf filter that
+ * makes sched_setaffinity fail from this point on; once attached, a filter can only be made
+ * more restrictive by later ones (including any policy the caller supplies via --seccomp_*),
+ * never removed, so this holds for the lifetime of the sandboxed process.
+ */
+static bool lockCpuAffinity(void) {
+	/* Idempotent: may already be set by containDropPrivs(), unless disable_no_new_privs. */
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) == -1) {
+		PLOG_W("prctl(PR_SET_NO_NEW_PRIVS, 1) failed, cannot lock down sched_setaffinity");
+		return false;
+	}
+
+	struct sock_filter filter[] = {
+	    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+	    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sched_setaffinity, 0, 1),
+	    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+	    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+	struct sock_fprog prog = {
+	    .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+	    .filter = filter,
+	};
+
+	if (util::syscall(__NR_seccomp, (uintptr_t)SECCOMP_SET_MODE_FILTER, (uintptr_t)0,
+		(uintptr_t)&prog) == -1) {
+		PLOG_W("seccomp(SECCOMP_SET_MODE_FILTER) failed, cannot lock down "
+		       "sched_setaffinity");
+		return false;
+	}
+	return true;
+}
 
 static const std::string listCpusInSet(cpu_set_t* mask) {
 	std::string ret;
@@ -136,7 +182,14 @@ bool initCpu(nsj_t* nsj) {
 		return false;
 	}
 
-	return true;
+	if (nsj->njc.disable_no_new_privs()) {
+		LOG_W("disable_no_new_privs is set: the sandboxed process can call "
+		      "sched_setaffinity() itself to undo the --max_cpus=%zu limit just applied",
+		    (size_t)nsj->njc.max_cpus());
+		return true;
+	}
+
+	return lockCpuAffinity();
 }
 
 }  // namespace cpu
