@@ -1,10 +1,12 @@
 #include "encap.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <string.h>
 #include <sys/socket.h>
 
 #include "logs.h"
+#include "macros.h"
 #include "net_defs.h"
 
 namespace nstun {
@@ -15,7 +17,8 @@ int send_socks5_greeting(int fd) {
 	    .num_auth = 1,
 	    .auth = {SOCKS5_AUTH_NONE},
 	};
-	if (send(fd, &greeting, sizeof(greeting), MSG_NOSIGNAL) != (ssize_t)sizeof(greeting)) {
+	if (TEMP_FAILURE_RETRY(send(fd, &greeting, sizeof(greeting), MSG_NOSIGNAL)) !=
+	    (ssize_t)sizeof(greeting)) {
 		return -1;
 	}
 	return 0;
@@ -27,6 +30,7 @@ bool parse_socks5_auth_reply(std::span<const uint8_t> data) {
 }
 
 int send_socks5_connect(int fd, const uint8_t* addr, uint16_t port_nbo, bool is_ipv6) {
+	if (addr == nullptr) return -1;
 	if (is_ipv6) {
 		socks5_req6 req = {
 		    .ver = SOCKS5_VERSION,
@@ -37,7 +41,8 @@ int send_socks5_connect(int fd, const uint8_t* addr, uint16_t port_nbo, bool is_
 		    .dst_port = port_nbo, /* Already in network byte order */
 		};
 		memcpy(req.dst_ip6, addr, sizeof(req.dst_ip6));
-		if (send(fd, &req, sizeof(req), MSG_NOSIGNAL) != (ssize_t)sizeof(req)) {
+		if (TEMP_FAILURE_RETRY(send(fd, &req, sizeof(req), MSG_NOSIGNAL)) !=
+		    (ssize_t)sizeof(req)) {
 			return -1;
 		}
 		return 0;
@@ -51,7 +56,8 @@ int send_socks5_connect(int fd, const uint8_t* addr, uint16_t port_nbo, bool is_
 		    .dst_port = port_nbo,
 		};
 		memcpy(&req.dst_ip4, addr, 4);
-		if (send(fd, &req, sizeof(req), MSG_NOSIGNAL) != (ssize_t)sizeof(req)) {
+		if (TEMP_FAILURE_RETRY(send(fd, &req, sizeof(req), MSG_NOSIGNAL)) !=
+		    (ssize_t)sizeof(req)) {
 			return -1;
 		}
 		return 0;
@@ -67,7 +73,7 @@ int send_socks5_udp_associate(int fd) {
 	    .dst_ip4 = 0,
 	    .dst_port = 0,
 	};
-	if (send(fd, &req, sizeof(req), MSG_NOSIGNAL) != (ssize_t)sizeof(req)) {
+	if (TEMP_FAILURE_RETRY(send(fd, &req, sizeof(req), MSG_NOSIGNAL)) != (ssize_t)sizeof(req)) {
 		return -1;
 	}
 	return 0;
@@ -131,7 +137,8 @@ int send_http_connect(int fd, const uint8_t* addr, uint16_t port_nbo, bool is_ip
 	}
 
 	if (n <= 0 || n >= (int)sizeof(buf)) return -1;
-	if (send(fd, buf, n, MSG_NOSIGNAL) != (ssize_t)n) return -1;
+	if (TEMP_FAILURE_RETRY(send(fd, buf, static_cast<size_t>(n), MSG_NOSIGNAL)) != (ssize_t)n)
+		return -1;
 	return 0;
 }
 
