@@ -199,11 +199,25 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		LOG_E("Proxy encapsulation is not supported for ICMP/ICMPv6");
 		return RuleParseStatus::ABORT;
 	}
+	if (r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT &&
+	    r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_UDP) {
+		LOG_E("HTTP CONNECT proxy encapsulation is not supported for UDP");
+		return RuleParseStatus::ABORT;
+	}
 
 	if (r.direction() == nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST) {
+		if (r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_SOCKS5 ||
+		    r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT) {
+			LOG_E("Proxy encapsulation is not supported for HOST_TO_GUEST rules");
+			return RuleParseStatus::ABORT;
+		}
 		nr->direction = NSTUN_DIR_HOST_TO_GUEST;
-	} else {
+	} else if (r.direction() ==
+		   nsjail::NsJailConfig_UserNet_NstunRule_Direction_GUEST_TO_HOST) {
 		nr->direction = NSTUN_DIR_GUEST_TO_HOST;
+	} else {
+		LOG_E("Unknown nstun rule direction: %d", static_cast<int>(r.direction()));
+		return RuleParseStatus::ABORT;
 	}
 
 	if (r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_DROP) {
@@ -219,7 +233,8 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 	} else if (r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT) {
 		nr->action = NSTUN_ACTION_ENCAP_CONNECT;
 	} else {
-		return RuleParseStatus::IGNORE;
+		LOG_E("Unknown nstun rule action: %d", static_cast<int>(r.action()));
+		return RuleParseStatus::ABORT;
 	}
 
 	if (r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_TCP) {
@@ -228,8 +243,11 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		nr->proto = NSTUN_PROTO_UDP;
 	} else if (r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ICMP) {
 		nr->proto = NSTUN_PROTO_ICMP;
-	} else {
+	} else if (r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ANY) {
 		nr->proto = NSTUN_PROTO_ANY;
+	} else {
+		LOG_E("Unknown nstun rule protocol: %d", static_cast<int>(r.proto()));
+		return RuleParseStatus::ABORT;
 	}
 
 	if (!set_port_range("sport", r.has_sport(), r.sport(), r.has_sport_end(), r.sport_end(),

@@ -182,6 +182,12 @@ static void networkLoop(Context* ctx) {
 } /* namespace nstun */
 
 bool nstun_init_child(int sock, nsj_t* nsj) {
+	const std::string& ns_iface = nsj->njc.user_net().ns_iface();
+	if (!nstun::validateIfaceName(ns_iface)) {
+		LOG_E("Invalid user_net interface name: '%s'", ns_iface.c_str());
+		return false;
+	}
+
 	/* Create TUN device. */
 	int tap_fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (tap_fd < 0) {
@@ -198,7 +204,11 @@ bool nstun_init_child(int sock, nsj_t* nsj) {
 
 	struct ifreq ifr = {};
 	ifr.ifr_flags = IFF_TUN | IFF_NO_PI; /* TUN, no packet info */
-	snprintf(ifr.ifr_name, IFNAMSIZ, "%s", nsj->njc.user_net().ns_iface().c_str());
+	int written = snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ns_iface.c_str());
+	if (written < 0 || static_cast<size_t>(written) >= IFNAMSIZ) {
+		LOG_E("Interface name '%s' exceeds IFNAMSIZ (%d)", ns_iface.c_str(), IFNAMSIZ - 1);
+		return false;
+	}
 
 	if (ioctl(tap_fd, TUNSETIFF, &ifr) < 0) {
 		PLOG_E("ioctl(TUNSETIFF)");
@@ -224,8 +234,8 @@ bool nstun_init_child(int sock, nsj_t* nsj) {
 }
 
 bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_handle) {
-	if (out_handle == nullptr) {
-		LOG_E("nstun_init_parent() requires an output handle");
+	if (nsj == nullptr || out_handle == nullptr) {
+		LOG_E("nstun_init_parent() requires valid nsj and output handle");
 		return false;
 	}
 	*out_handle = nullptr;
@@ -241,62 +251,9 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 
 	std::unique_ptr<nstun::Context> ctx = std::make_unique<nstun::Context>();
 	ctx->epoll_fd = -1; /* Not used yet */
+	ctx->stop_fd = -1;
 	ctx->tap_fd = tap_fd;
 	ctx->nsj = nsj;
-
-	auto assign_ip = [](const std::string& str, uint32_t* ip) {
-		if (inet_pton(AF_INET, str.c_str(), ip) != 1) {
-			LOG_E("Failed to parse IP: %s", str.c_str());
-			return false;
-		}
-		return true;
-	};
-
-	if (!nsj->njc.user_net().ip4().empty()) {
-		if (!assign_ip(nsj->njc.user_net().ip4(), &ctx->guest_ip4)) {
-			close(tap_fd);
-			return false;
-		}
-		ctx->ip4_configured = true;
-	}
-	if (!nsj->njc.user_net().gw4().empty()) {
-		if (!assign_ip(nsj->njc.user_net().gw4(), &ctx->host_ip4)) {
-			close(tap_fd);
-			return false;
-		}
-	}
-
-	if (!nsj->njc.user_net().ip6().empty()) {
-		if (inet_pton(AF_INET6, nsj->njc.user_net().ip6().c_str(), ctx->guest_ip6) != 1) {
-			LOG_E("Cannot convert '%s' into an IPv6 address",
-			    nsj->njc.user_net().ip6().c_str());
-			close(tap_fd);
-			return false;
-		}
-		ctx->ip6_configured = true;
-	}
-	if (!nsj->njc.user_net().gw6().empty()) {
-		if (inet_pton(AF_INET6, nsj->njc.user_net().gw6().c_str(), ctx->host_ip6) != 1) {
-			LOG_E("Cannot convert '%s' into an IPv6 address",
-			    nsj->njc.user_net().gw6().c_str());
-			close(tap_fd);
-			return false;
-		}
-	}
-
-	ctx->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-	if (ctx->epoll_fd == -1) {
-		PLOG_E("epoll_create1(EPOLL_CLOEXEC)");
-		close(ctx->tap_fd);
-		return false;
-	}
-	ctx->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	if (ctx->stop_fd == -1) {
-		PLOG_E("eventfd(stop_fd)");
-		close(ctx->epoll_fd);
-		close(ctx->tap_fd);
-		return false;
-	}
 
 	auto cleanup_and_fail = [&ctx]() -> bool {
 		for (auto& [fd, _] : ctx->host_listener_fd_to_rule) {
@@ -318,6 +275,84 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 		return false;
 	};
 
+	if (!nstun::validateIfaceName(nsj->njc.user_net().ns_iface())) {
+		LOG_E("Invalid user_net interface name: '%s'",
+		    nsj->njc.user_net().ns_iface().c_str());
+		return cleanup_and_fail();
+	}
+
+	auto assign_tun_ip4 = [](const std::string& str, const char* field, uint32_t* ip) {
+		if (inet_pton(AF_INET, str.c_str(), ip) != 1 || !nstun::validateTunIp4(*ip)) {
+			LOG_E("Invalid user_net %s IPv4 address: '%s'", field, str.c_str());
+			return false;
+		}
+		return true;
+	};
+
+	auto assign_tun_ip6 = [](const std::string& str, const char* field,
+				  uint8_t ip[nstun::IPV6_ADDR_LEN]) {
+		if (inet_pton(AF_INET6, str.c_str(), ip) != 1 || !nstun::validateTunIp6(ip)) {
+			LOG_E("Invalid user_net %s IPv6 address: '%s'", field, str.c_str());
+			return false;
+		}
+		return true;
+	};
+
+	if (!nsj->njc.user_net().ip4().empty()) {
+		if (!assign_tun_ip4(nsj->njc.user_net().ip4(), "ip4", &ctx->guest_ip4)) {
+			return cleanup_and_fail();
+		}
+		ctx->ip4_configured = true;
+		if (!nsj->njc.user_net().gw4().empty()) {
+			if (!assign_tun_ip4(nsj->njc.user_net().gw4(), "gw4", &ctx->host_ip4)) {
+				return cleanup_and_fail();
+			}
+			if (ctx->guest_ip4 == ctx->host_ip4) {
+				LOG_E("user_net ip4 and gw4 must be distinct ('%s')",
+				    nsj->njc.user_net().ip4().c_str());
+				return cleanup_and_fail();
+			}
+		}
+	} else if (nsj->njc.user_net().has_gw4() && !nsj->njc.user_net().gw4().empty()) {
+		uint32_t unused_gw4 = 0;
+		if (!assign_tun_ip4(nsj->njc.user_net().gw4(), "gw4", &unused_gw4)) {
+			return cleanup_and_fail();
+		}
+	}
+
+	if (!nsj->njc.user_net().ip6().empty()) {
+		if (!assign_tun_ip6(nsj->njc.user_net().ip6(), "ip6", ctx->guest_ip6)) {
+			return cleanup_and_fail();
+		}
+		ctx->ip6_configured = true;
+		if (!nsj->njc.user_net().gw6().empty()) {
+			if (!assign_tun_ip6(nsj->njc.user_net().gw6(), "gw6", ctx->host_ip6)) {
+				return cleanup_and_fail();
+			}
+			if (memcmp(ctx->guest_ip6, ctx->host_ip6, nstun::IPV6_ADDR_LEN) == 0) {
+				LOG_E("user_net ip6 and gw6 must be distinct ('%s')",
+				    nsj->njc.user_net().ip6().c_str());
+				return cleanup_and_fail();
+			}
+		}
+	} else if (nsj->njc.user_net().has_gw6() && !nsj->njc.user_net().gw6().empty()) {
+		uint8_t unused_gw6[nstun::IPV6_ADDR_LEN] = {};
+		if (!assign_tun_ip6(nsj->njc.user_net().gw6(), "gw6", unused_gw6)) {
+			return cleanup_and_fail();
+		}
+	}
+
+	ctx->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	if (ctx->epoll_fd == -1) {
+		PLOG_E("epoll_create1(EPOLL_CLOEXEC)");
+		return cleanup_and_fail();
+	}
+	ctx->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (ctx->stop_fd == -1) {
+		PLOG_E("eventfd(stop_fd)");
+		return cleanup_and_fail();
+	}
+
 	for (int i = 0; i < nsj->njc.user_net().rule4_size(); i++) {
 		const auto& r = nsj->njc.user_net().rule4(i);
 
@@ -337,16 +372,33 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 			}
 		}
 
-		if (r.has_redirect_ip() &&
-		    inet_pton(AF_INET, r.redirect_ip().c_str(), &nr.redirect_ip4) != 1) {
-			LOG_E("Invalid redirect IPv4 address: %s", r.redirect_ip().c_str());
-			return cleanup_and_fail();
+		if (r.has_redirect_ip()) {
+			if (inet_pton(AF_INET, r.redirect_ip().c_str(), &nr.redirect_ip4) != 1) {
+				LOG_E("Invalid redirect IPv4 address: %s", r.redirect_ip().c_str());
+				return cleanup_and_fail();
+			}
+			if (nr.action == NSTUN_ACTION_REDIRECT &&
+			    nr.redirect_ip4 == htonl(INADDR_ANY)) {
+				LOG_E("REDIRECT rule cannot use unspecified IPv4 redirect_ip: %s",
+				    r.redirect_ip().c_str());
+				return cleanup_and_fail();
+			}
 		}
 		nr.redirect_port = r.has_redirect_port() ? r.redirect_port() : 0;
 
 		ctx->rules.push_back(nr);
 
 		if (nr.direction == NSTUN_DIR_HOST_TO_GUEST && nr.action == NSTUN_ACTION_REDIRECT) {
+			if (!ctx->ip4_configured) {
+				LOG_E("HOST_TO_GUEST IPv4 REDIRECT requires user_net.ip4 to be "
+				      "configured");
+				return cleanup_and_fail();
+			}
+			if (ctx->host_ip4 == htonl(INADDR_ANY)) {
+				LOG_E("HOST_TO_GUEST IPv4 REDIRECT requires user_net.gw4 to be "
+				      "configured");
+				return cleanup_and_fail();
+			}
 			if (nr.proto != NSTUN_PROTO_TCP && nr.proto != NSTUN_PROTO_UDP) {
 				LOG_E("HOST_TO_GUEST REDIRECT only supported for TCP/UDP");
 				return cleanup_and_fail();
@@ -355,6 +407,7 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 				LOG_E("HOST_TO_GUEST REDIRECT requires 'dport' to be specified");
 				return cleanup_and_fail();
 			}
+			const uint32_t bind_ip4 = nstun::resolveHostBindAddr4(nr);
 			for (uint32_t port = nr.dport_start; port <= nr.dport_end; port++) {
 				int type = (nr.proto == NSTUN_PROTO_TCP) ? SOCK_STREAM : SOCK_DGRAM;
 				int fd = socket(AF_INET, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -389,10 +442,11 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 
 				struct sockaddr_in addr = INIT_SOCKADDR_IN(AF_INET);
 				addr.sin_port = htons(port);
-				addr.sin_addr.s_addr = nr.src_ip4;
+				addr.sin_addr.s_addr = bind_ip4;
 
 				if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
-					PLOG_E("bind() for HOST_TO_GUEST on port %u", port);
+					PLOG_E("bind(%s:%u) for HOST_TO_GUEST",
+					    nstun::ip4_to_string(bind_ip4).c_str(), port);
 					close(fd);
 					return cleanup_and_fail();
 				}
@@ -414,9 +468,9 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 				}
 
 				ctx->host_listener_fd_to_rule[fd] = nr;
-				LOG_I(
-				    "Listening on host port %u for inbound %s redirection to guest",
-				    port, (nr.proto == NSTUN_PROTO_TCP) ? "TCP" : "UDP");
+				LOG_I("Listening on %s:%u for inbound %s redirection to guest",
+				    nstun::ip4_to_string(bind_ip4).c_str(), port,
+				    (nr.proto == NSTUN_PROTO_TCP) ? "TCP" : "UDP");
 			}
 		}
 	}
@@ -460,6 +514,15 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 					    r.redirect_ip().c_str());
 					return cleanup_and_fail();
 				}
+				const struct in6_addr redirect_in6 =
+				    nstun::ip6_from_bytes(nr.redirect_ip6);
+				if (nr.action == NSTUN_ACTION_REDIRECT &&
+				    IN6_IS_ADDR_UNSPECIFIED(&redirect_in6)) {
+					LOG_E("REDIRECT rule cannot use unspecified IPv6 "
+					      "redirect_ip: %s",
+					    r.redirect_ip().c_str());
+					return cleanup_and_fail();
+				}
 			}
 		}
 		nr.redirect_port = r.has_redirect_port() ? r.redirect_port() : 0;
@@ -467,6 +530,17 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 		ctx->rules.push_back(nr);
 
 		if (nr.direction == NSTUN_DIR_HOST_TO_GUEST && nr.action == NSTUN_ACTION_REDIRECT) {
+			if (!ctx->ip6_configured) {
+				LOG_E("HOST_TO_GUEST IPv6 REDIRECT requires user_net.ip6 to be "
+				      "configured");
+				return cleanup_and_fail();
+			}
+			const struct in6_addr gw6_in6 = nstun::ip6_from_bytes(ctx->host_ip6);
+			if (IN6_IS_ADDR_UNSPECIFIED(&gw6_in6)) {
+				LOG_E("HOST_TO_GUEST IPv6 REDIRECT requires user_net.gw6 to be "
+				      "configured");
+				return cleanup_and_fail();
+			}
 			if (nr.proto != NSTUN_PROTO_TCP && nr.proto != NSTUN_PROTO_UDP) {
 				LOG_E("HOST_TO_GUEST REDIRECT only supported for TCP/UDP");
 				return cleanup_and_fail();
@@ -475,6 +549,7 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 				LOG_E("HOST_TO_GUEST REDIRECT requires 'dport' to be specified");
 				return cleanup_and_fail();
 			}
+			const struct in6_addr bind_ip6 = nstun::resolveHostBindAddr6(nr);
 			for (uint32_t port = nr.dport_start; port <= nr.dport_end; port++) {
 				int type = (nr.proto == NSTUN_PROTO_TCP) ? SOCK_STREAM : SOCK_DGRAM;
 				int fd = socket(AF_INET6, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -515,10 +590,11 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 
 				struct sockaddr_in6 addr = INIT_SOCKADDR_IN6(AF_INET6);
 				addr.sin6_port = htons(port);
-				memcpy(addr.sin6_addr.s6_addr, nr.src_ip6, sizeof(nr.src_ip6));
+				addr.sin6_addr = bind_ip6;
 
 				if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
-					PLOG_E("bind() for HOST_TO_GUEST IPv6 on port %u", port);
+					PLOG_E("bind([%s]:%u) for HOST_TO_GUEST IPv6",
+					    nstun::ip6_to_string(bind_ip6.s6_addr).c_str(), port);
 					close(fd);
 					return cleanup_and_fail();
 				}
@@ -540,9 +616,10 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 				}
 
 				ctx->host_listener_fd_to_rule[fd] = nr;
-				LOG_I("Listening on host IPv6 port %u for inbound %s redirection "
+				LOG_I("Listening on [%s]:%u for inbound %s redirection "
 				      "to guest",
-				    port, (nr.proto == NSTUN_PROTO_TCP) ? "TCP" : "UDP");
+				    nstun::ip6_to_string(bind_ip6.s6_addr).c_str(), port,
+				    (nr.proto == NSTUN_PROTO_TCP) ? "TCP" : "UDP");
 			}
 		}
 	}
