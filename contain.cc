@@ -62,8 +62,8 @@ static bool containUserNs(nsj_t* nsj) {
 	return user::initNs(nsj);
 }
 
-static bool containInitPidNs(nsj_t* nsj) {
-	return pid::initNs(nsj);
+static bool containInitPidNs(nsj_t* nsj, pid_t* expected_parent) {
+	return pid::initNs(nsj, expected_parent);
 }
 
 static bool containInitNetNs(nsj_t* nsj) {
@@ -476,9 +476,9 @@ bool setupFD(nsj_t* nsj, int fd_in, int fd_out, int fd_err) {
 	return true;
 }
 
-bool containProc(nsj_t* nsj, int parent_fd, pid_t expected_parent) {
+bool containProc(nsj_t* nsj, int parent_fd, pid_t* expected_parent) {
 	RETURN_ON_FAILURE(containUserNs(nsj));
-	RETURN_ON_FAILURE(containInitPidNs(nsj));
+	RETURN_ON_FAILURE(containInitPidNs(nsj, expected_parent));
 	RETURN_ON_FAILURE(containInitMountNs(nsj));
 	RETURN_ON_FAILURE(containInitNetNs(nsj));
 	RETURN_ON_FAILURE(containInitUtsNs(nsj));
@@ -492,7 +492,7 @@ bool containProc(nsj_t* nsj, int parent_fd, pid_t expected_parent) {
 	RETURN_ON_FAILURE(containTSC(nsj));
 	RETURN_ON_FAILURE(containMDWE(nsj));
 	RETURN_ON_FAILURE(containSetLimits(nsj));
-	RETURN_ON_FAILURE(containPrepareEnv(nsj, parent_fd, expected_parent));
+	RETURN_ON_FAILURE(containPrepareEnv(nsj, parent_fd, *expected_parent));
 	RETURN_ON_FAILURE(containMakeFdsCOE(nsj));
 
 	return true;

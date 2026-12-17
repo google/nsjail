@@ -211,7 +211,7 @@ static void newProc(
 			}
 		}
 	}
-	if (!contain::containProc(nsj, pipefd, expected_parent)) {
+	if (!contain::containProc(nsj, pipefd, &expected_parent)) {
 		return;
 	}
 	if (!nsj->njc.keep_env()) {

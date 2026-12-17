@@ -23,12 +23,13 @@
 #define NS_PID_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 
 #include "nsjail.h"
 
 namespace pid {
 
-bool initNs(nsj_t* nsj);
+bool initNs(nsj_t* nsj, pid_t* expected_parent);
 
 }  // namespace pid
 

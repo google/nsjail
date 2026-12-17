@@ -31,7 +31,7 @@ namespace contain {
 
 bool setupFD(nsj_t* nsj, int fd_in, int fd_out, int fd_err);
 bool setupParentDeathSignal(int parent_fd, pid_t expected_parent);
-bool containProc(nsj_t* nsj, int parent_fd, pid_t expected_parent);
+bool containProc(nsj_t* nsj, int parent_fd, pid_t* expected_parent);
 
 }  // namespace contain
 
