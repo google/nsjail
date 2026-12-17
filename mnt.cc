@@ -138,8 +138,26 @@ const std::string describeMountPt(const nsjail::MountPt& mpt) {
 
 namespace fs = std::filesystem;
 
-static bool tryCreateDir(const std::string& path, bool log_errors = true) {
-	if (mkdir(path.c_str(), 0755) == -1 && errno != EEXIST) {
+/*
+ * The staging work directories live at predictable paths, several of them in
+ * world-writable parents (/tmp, /dev/shm, $TMPDIR).  A local attacker who can
+ * pre-create such a path must not be able to redirect the privileged staging
+ * mount tree: a pre-planted symlink would be followed by mount(2)/
+ * move_mount()/pivot_root(), and an attacker-owned directory can be renamed
+ * and replaced with a symlink mid-staging (the sticky bit only protects
+ * directories owned by the operator), making nsjail create mount targets on
+ * the host filesystem outside the staging root.
+ *
+ * Parent directories (e.g. /tmp itself) only need to be real directories,
+ * never symlinks.  The work directory itself must additionally be owned by
+ * the uid the jail setup runs as and must not be group- or world-writable.
+ * findWorkDir() runs in the child after the uid change, so getuid() is the
+ * inside id; a directory created by an earlier run appears under that same
+ * id through the uid mapping, while an attacker's directory shows up as an
+ * unmapped (overflow) uid.
+ */
+static bool tryCreateDir(const std::string& path, bool log_errors, bool is_work_dir) {
+	if (mkdir(path.c_str(), is_work_dir ? 0700 : 0755) == -1 && errno != EEXIST) {
 		if (errno != EROFS || !util::existsAsDir(path.c_str())) {
 			if (log_errors) {
 				PLOG_D("mkdir('%s')", path.c_str());
@@ -147,7 +165,39 @@ static bool tryCreateDir(const std::string& path, bool log_errors = true) {
 			return false;
 		}
 	}
-	if (access(path.c_str(), R_OK) == -1) {
+	struct stat st;
+	if (lstat(path.c_str(), &st) == -1) {
+		if (log_errors) {
+			PLOG_W("lstat('%s')", path.c_str());
+		}
+		return false;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		LOG_W("Refusing to use '%s' as a staging directory: not a directory "
+		      "(symlink or other file type)",
+		    path.c_str());
+		return false;
+	}
+	if (is_work_dir) {
+		if (st.st_uid != getuid()) {
+			LOG_W("Refusing to use staging directory '%s': owned by uid %lu, "
+			      "expected %lu",
+			    path.c_str(), (unsigned long)st.st_uid, (unsigned long)getuid());
+			return false;
+		}
+		if (st.st_mode & 0022) {
+			LOG_W("Refusing to use staging directory '%s': group/world-writable "
+			      "(mode %04o)",
+			    path.c_str(), (unsigned)(st.st_mode & 07777));
+			return false;
+		}
+		if (access(path.c_str(), W_OK | X_OK) == -1) {
+			if (log_errors) {
+				PLOG_W("access('%s', W_OK|X_OK)", path.c_str());
+			}
+			return false;
+		}
+	} else if (access(path.c_str(), R_OK) == -1) {
 		if (log_errors) {
 			PLOG_W("access('%s', R_OK)", path.c_str());
 		}
@@ -192,24 +242,25 @@ std::unique_ptr<std::string> findWorkDir(nsj_t* nsj, const char* purpose) {
 
 	for (const auto& path : candidates) {
 		size_t last_slash = path.rfind('/');
-		if (last_slash != std::string::npos && last_slash > 0) {
-			tryCreateDir(path.substr(0, last_slash), false);
+		if (last_slash != std::string::npos && last_slash > 0 &&
+		    !tryCreateDir(path.substr(0, last_slash), false, false)) {
+			continue;
 		}
-		if (tryCreateDir(path, true)) {
+		if (tryCreateDir(path, true, true)) {
 			return std::make_unique<std::string>(path);
 		}
 	}
 
 	std::string root_dir = findWritableDirUnderRoot();
-	if (!root_dir.empty()) {
+	if (!root_dir.empty() && tryCreateDir(root_dir, false, false)) {
 		std::string candidate = root_dir + "/" + suffix;
-		if (tryCreateDir(candidate, false)) {
+		if (tryCreateDir(candidate, false, true)) {
 			return std::make_unique<std::string>(candidate);
 		}
 	}
 
 	std::string fallback = "/tmp/" + suffix + "." + std::to_string(util::rnd64());
-	if (tryCreateDir(fallback, true)) {
+	if (tryCreateDir(fallback, true, true)) {
 		return std::make_unique<std::string>(fallback);
 	}
 
