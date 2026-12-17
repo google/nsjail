@@ -118,6 +118,11 @@ static bool prepareAndCommit(nsj_t* nsj) {
 			PLOG_E("seccomp(SECCOMP_SET_MODE_FILTER) failed");
 			return false;
 		}
+		if (ret != 0) {
+			/* SECCOMP_FILTER_FLAG_TSYNC: TID of a thread which couldn't be synced */
+			LOG_E("seccomp(SECCOMP_SET_MODE_FILTER) failed, couldn't sync TID=%d", ret);
+			return false;
+		}
 	} else {
 		if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &nsj->seccomp_fprog, 0, 0)) {
 			PLOG_W("prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) failed");
