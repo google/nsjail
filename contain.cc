@@ -118,29 +118,62 @@ bool setupParentDeathSignal(int parent_fd, pid_t expected_parent) {
 	return true;
 }
 
+static bool containPersonality(nsj_t* nsj) {
+	/* The personality flags which are controlled with the persona_* options */
+	constexpr unsigned long kManagedFlags = ADDR_COMPAT_LAYOUT | MMAP_PAGE_ZERO |
+						READ_IMPLIES_EXEC | ADDR_LIMIT_3GB |
+						ADDR_NO_RANDOMIZE;
+
+	unsigned long requested = 0;
+	if (nsj->njc.persona_addr_compat_layout()) {
+		requested |= ADDR_COMPAT_LAYOUT;
+	}
+	if (nsj->njc.persona_mmap_page_zero()) {
+		requested |= MMAP_PAGE_ZERO;
+	}
+	if (nsj->njc.persona_read_implies_exec()) {
+		requested |= READ_IMPLIES_EXEC;
+	}
+	if (nsj->njc.persona_addr_limit_3gb()) {
+		requested |= ADDR_LIMIT_3GB;
+	}
+	if (nsj->njc.persona_addr_no_randomize()) {
+		requested |= ADDR_NO_RANDOMIZE;
+	}
+
+	/*
+	 * The personality is inherited across clone() and execve(). Clear the managed flags which
+	 * were not requested, so that e.g. a launcher running with ASLR disabled (setarch -R, gdb)
+	 * doesn't silently disable it inside the jail as well.
+	 */
+	int cur = ::personality(0xffffffffUL);
+	if (cur == -1) {
+		/* Not supported everywhere (e.g. some syscall filters or emulated kernels) */
+		PLOG_D("personality(0xffffffff), cannot check for inherited personality flags");
+		if (requested && ::personality(requested) == -1) {
+			PLOG_E("personality(%#lx)", requested);
+			return false;
+		}
+		return true;
+	}
+
+	const unsigned long cur_persona = static_cast<unsigned int>(cur);
+	const unsigned long new_persona = (cur_persona & ~kManagedFlags) | requested;
+	if (new_persona == cur_persona) {
+		return true;
+	}
+	LOG_D("Changing personality from %#lx to %#lx", cur_persona, new_persona);
+	if (::personality(new_persona) == -1) {
+		PLOG_E("personality(%#lx)", new_persona);
+		return false;
+	}
+	return true;
+}
+
 static bool containPrepareEnv(nsj_t* nsj, int parent_fd, pid_t expected_parent) {
 	/* Effective UID/GID changes clear PDEATHSIG, so restore it after containUserNs(). */
 	RETURN_ON_FAILURE(setupParentDeathSignal(parent_fd, expected_parent));
-	unsigned long personality = 0;
-	if (nsj->njc.persona_addr_compat_layout()) {
-		personality |= ADDR_COMPAT_LAYOUT;
-	}
-	if (nsj->njc.persona_mmap_page_zero()) {
-		personality |= MMAP_PAGE_ZERO;
-	}
-	if (nsj->njc.persona_read_implies_exec()) {
-		personality |= READ_IMPLIES_EXEC;
-	}
-	if (nsj->njc.persona_addr_limit_3gb()) {
-		personality |= ADDR_LIMIT_3GB;
-	}
-	if (nsj->njc.persona_addr_no_randomize()) {
-		personality |= ADDR_NO_RANDOMIZE;
-	}
-	if (personality && ::personality(personality) == -1) {
-		PLOG_E("personality(%lx)", personality);
-		return false;
-	}
+	RETURN_ON_FAILURE(containPersonality(nsj));
 	LOG_D("setpriority(%d)", nsj->njc.nice_level());
 	errno = 0;
 	if (setpriority(PRIO_PROCESS, 0, nsj->njc.nice_level()) == -1 && errno != 0) {
