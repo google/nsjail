@@ -95,6 +95,10 @@ bool setLogStderrLevel(enum llevel_t ll);
 void closeLogStderr(void);
 bool logSet();
 int logFd();
+/* Record FDs inherited from the caller; must be called first thing in main() */
+void snapshotInheritedFds(void);
+/* True if fd was already open when nsjail started (inherited from the caller) */
+bool fdInherited(int fd);
 
 }  // namespace logs
 

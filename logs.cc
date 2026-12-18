@@ -21,6 +21,7 @@
 
 #include "logs.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -29,11 +30,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <algorithm>
+#include <vector>
 
 #include "macros.h"
 #include "util.h"
@@ -83,6 +88,52 @@ static void updateStderrFdDistinct(void) {
 	}
 	_log_stderr_fd_distinct =
 	    (st_log.st_dev != st_err.st_dev || st_log.st_ino != st_err.st_ino);
+}
+
+/*
+ * FDs open when the process started, i.e. inherited from the caller. Captured by
+ * snapshotInheritedFds() at the beginning of main(), before any FD is opened by
+ * nsjail itself, except for the CLOEXEC duplicate of stderr created by log_init().
+ */
+static std::vector<int> _inherited_fds;
+
+void snapshotInheritedFds(void) {
+	_inherited_fds.clear();
+	const int logfd = (_log_fd != STDERR_FILENO) ? _log_fd : -1;
+	int dirfd = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	if (dirfd != -1) {
+		DIR* dir = fdopendir(dirfd);
+		if (dir != nullptr) {
+			for (struct dirent* e; (e = readdir(dir)) != nullptr;) {
+				if (e->d_name[0] == '.') {
+					continue;
+				}
+				int fd = (int)strtol(e->d_name, nullptr, 10);
+				if (fd != dirfd && fd != logfd) {
+					_inherited_fds.push_back(fd);
+				}
+			}
+			closedir(dir);
+			return;
+		}
+		close(dirfd);
+	}
+	/* Fallback if /proc is unavailable */
+	struct rlimit rl;
+	int maxfd = 1024;
+	if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY &&
+	    rl.rlim_max > (rlim_t)maxfd) {
+		maxfd = (int)std::min<rlim_t>(rl.rlim_max, (rlim_t)INT_MAX);
+	}
+	for (int fd = 0; fd < maxfd; fd++) {
+		if (fd != logfd && fcntl(fd, F_GETFD) != -1) {
+			_inherited_fds.push_back(fd);
+		}
+	}
+}
+
+bool fdInherited(int fd) {
+	return std::find(_inherited_fds.begin(), _inherited_fds.end(), fd) != _inherited_fds.end();
 }
 
 /*

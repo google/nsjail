@@ -612,6 +612,25 @@ static bool parseBindMountArg(nsj_t* nsj, const char* flag_name, const char* spe
 	return true;
 }
 
+static void dropUninheritedPassFds(nsj_t* nsj) {
+	std::vector<int> kept;
+	for (const int fd : nsj->passfds) {
+		if (logs::fdInherited(fd)) {
+			kept.push_back(fd);
+			continue;
+		}
+		LOG_W("Ignoring --pass_fd=%d: fd was not open when nsjail started", fd);
+		/*
+		 * FDs 0-2 are kept open by default anyway; only remove explicitly
+		 * passed FDs above stderr from the list of FDs passed to the child
+		 */
+		if (fd > STDERR_FILENO) {
+			std::erase(nsj->openfds, fd);
+		}
+	}
+	nsj->passfds = std::move(kept);
+}
+
 std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	std::unique_ptr<nsj_t> nsj(new nsj_t);
 
@@ -1217,6 +1236,8 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		return nullptr;
 	}
 	setupUsers(nsj.get());
+
+	dropUninheritedPassFds(nsj.get());
 
 	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0 &&
 	    nsj->njc.cgroup_mem_swap_max() >= (ssize_t)0) {
