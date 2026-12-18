@@ -258,14 +258,22 @@ bool initNsFromParent(nsj_t* nsj, pid_t pid) {
 }
 
 bool initNsFromChild(nsj_t* nsj) {
+	uid_t ruid, euid, suid;
+	gid_t rgid, egid, sgid;
+	if (getresuid(&ruid, &euid, &suid) == -1 || getresgid(&rgid, &egid, &sgid) == -1) {
+		PLOG_E("getresuid()/getresgid()");
+		return false;
+	}
 	/*
 	 * Without a user namespace a non-root launcher keeps its own credentials, but only if they
-	 * already match the requested ones. Otherwise try to change them below and fail if that is
-	 * not permitted, instead of silently running as the launcher.
+	 * already match the requested ones (including effective and saved IDs). Otherwise try to
+	 * change them below and fail if that is not permitted, instead of silently running as the
+	 * launcher.
 	 */
-	if (!nsj->njc.clone_newuser() && nsj->orig_euid != 0 &&
-	    nsj->uids[0].inside_id == getuid() && nsj->gids[0].inside_id == getgid() &&
-	    nsj->gids.size() == 1) {
+	if (!nsj->njc.clone_newuser() && euid != 0 && nsj->uids[0].inside_id == ruid &&
+	    nsj->uids[0].inside_id == euid && nsj->uids[0].inside_id == suid &&
+	    nsj->gids[0].inside_id == rgid && nsj->gids[0].inside_id == egid &&
+	    nsj->gids[0].inside_id == sgid && nsj->gids.size() == 1) {
 		return true;
 	}
 
