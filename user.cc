@@ -266,6 +266,35 @@ bool initNsFromChild(nsj_t* nsj) {
 	if (!nsj->njc.clone_newuser() && nsj->orig_euid != 0 &&
 	    nsj->uids[0].inside_id == getuid() && nsj->gids[0].inside_id == getgid() &&
 	    nsj->gids.size() == 1) {
+		/*
+		 * Without a user namespace setgroups(2) is unavailable to a
+		 * non-root launcher, so any supplementary groups inherited from the
+		 * launcher would remain usable for group-based access checks in the
+		 * jail. Fail closed unless the launcher only carries the primary gid.
+		 */
+		const int ngroups = getgroups(0, nullptr);
+		if (ngroups == -1) {
+			PLOG_E("getgroups(0, nullptr)");
+			return false;
+		}
+		if (ngroups > 0) {
+			std::vector<gid_t> groups(ngroups);
+			if (getgroups(ngroups, groups.data()) == -1) {
+				PLOG_E("getgroups(%d, ...)", ngroups);
+				return false;
+			}
+			const gid_t primary_gid = (gid_t)nsj->gids[0].inside_id;
+			for (gid_t gid : groups) {
+				if (gid != primary_gid) {
+					LOG_E(
+					    "Launcher supplementary group %u would remain usable inside "
+					    "the jail without a user namespace; clear supplementary "
+					    "groups before starting nsjail or keep CLONE_NEWUSER enabled",
+					    (unsigned int)gid);
+					return false;
+				}
+			}
+		}
 		return true;
 	}
 
