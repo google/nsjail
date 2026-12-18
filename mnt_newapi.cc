@@ -536,6 +536,14 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	if (proto.noexec()) {
 		mpt.flags |= MS_NOEXEC;
 	}
+	/*
+	 * procfs never needs to honor setuid bits, expose device nodes, or allow
+	 * execution. Apply the same mandatory hardening here as for the
+	 * auto-provisioned /proc mount, including for explicit config mounts.
+	 */
+	if (proto.fstype() == "proc") {
+		mpt.flags |= MS_NOSUID | MS_NODEV | MS_NOEXEC;
+	}
 	if (proto.has_options()) {
 		const bool is_bind = proto.is_bind() || !proto.src_content().empty();
 		std::string err;
