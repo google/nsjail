@@ -185,9 +185,10 @@ bool preparePolicy(nsj_t* nsj) {
 	}
 
 	kafel_ctxt_t ctxt = kafel_ctxt_create();
+	FILE* f = nullptr;
 	std::string combined_seccomp_policy;
 	if (!nsj->njc.seccomp_policy_file().empty()) {
-		FILE* f = fopen(nsj->njc.seccomp_policy_file().c_str(), "r");
+		f = fopen(nsj->njc.seccomp_policy_file().c_str(), "re");
 		if (!f) {
 			PLOG_W("Couldn't open the kafel seccomp policy file '%s'",
 			    nsj->njc.seccomp_policy_file().c_str());
@@ -209,7 +210,11 @@ bool preparePolicy(nsj_t* nsj) {
 		}
 	}
 
-	if (kafel_compile(ctxt, &nsj->seccomp_fprog) != 0) {
+	int rv = kafel_compile(ctxt, &nsj->seccomp_fprog);
+	if (f != nullptr) {
+		fclose(f);
+	}
+	if (rv != 0) {
 		LOG_E("Could not compile policy: %s", kafel_error_msg(ctxt));
 		kafel_ctxt_destroy(&ctxt);
 		return false;

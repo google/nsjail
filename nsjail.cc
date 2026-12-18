@@ -359,6 +359,7 @@ void setTC(int fd, const struct termios* trm) {
 }  // namespace nsjail
 
 int main(int argc, char* argv[]) {
+	logs::snapshotInheritedFds();
 	std::unique_ptr<nsj_t> nsj = cmdline::parseArgs(argc, argv);
 	std::unique_ptr<struct termios> trm = nsjail::getTC(STDIN_FILENO);
 
