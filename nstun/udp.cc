@@ -334,7 +334,7 @@ static void handle_udp_socks5_associate(Context* ctx, UdpFlow* flow, uint32_t ev
 			hdr->atyp = SOCKS5_ATYP_IPV6;
 			memcpy(hdr->dst_ip6, flow->orig_dest_ip6, sizeof(hdr->dst_ip6));
 			hdr->dst_port = htons(flow->orig_dest_port);
-			memcpy(s5_pkt.data() + sizeof(socks5_udp_hdr6), pkt.data(), pkt.size());
+			std::copy(pkt.begin(), pkt.end(), s5_pkt.begin() + sizeof(socks5_udp_hdr6));
 			sendto(flow->host_fd, s5_pkt.data(), s5_pkt.size(), MSG_NOSIGNAL,
 			    (struct sockaddr*)&dest_addr, sizeof(dest_addr));
 		} else {
@@ -345,7 +345,7 @@ static void handle_udp_socks5_associate(Context* ctx, UdpFlow* flow, uint32_t ev
 			hdr->atyp = SOCKS5_ATYP_IPV4;
 			hdr->dst_ip4 = flow->orig_dest_ip4;
 			hdr->dst_port = htons(flow->orig_dest_port);
-			memcpy(s5_pkt.data() + sizeof(socks5_udp_hdr), pkt.data(), pkt.size());
+			std::copy(pkt.begin(), pkt.end(), s5_pkt.begin() + sizeof(socks5_udp_hdr));
 			sendto(flow->host_fd, s5_pkt.data(), s5_pkt.size(), MSG_NOSIGNAL,
 			    (struct sockaddr*)&dest_addr, sizeof(dest_addr));
 		}
