@@ -36,6 +36,7 @@ extern "C" {
 #include "kafel.h"
 }
 #include "logs.h"
+#include "macros.h"
 #include "unotify/syscall_defs.h"
 #include "util.h"
 
@@ -185,18 +186,33 @@ bool preparePolicy(nsj_t* nsj) {
 	}
 
 	kafel_ctxt_t ctxt = kafel_ctxt_create();
+	FILE* policy_file = nullptr;
 	std::string combined_seccomp_policy;
 	if (!nsj->njc.seccomp_policy_file().empty()) {
-		FILE* f = fopen(nsj->njc.seccomp_policy_file().c_str(), "r");
-		if (!f) {
-			PLOG_W("Couldn't open the kafel seccomp policy file '%s'",
+		int fd = TEMP_FAILURE_RETRY(open(nsj->njc.seccomp_policy_file().c_str(),
+		    O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+		if (fd == -1) {
+			if (errno == ELOOP) {
+				LOG_E("Refusing to open symlink as seccomp policy file '%s'",
+				    nsj->njc.seccomp_policy_file().c_str());
+			} else {
+				PLOG_W("Couldn't open the kafel seccomp policy file '%s'",
+				    nsj->njc.seccomp_policy_file().c_str());
+			}
+			kafel_ctxt_destroy(&ctxt);
+			return false;
+		}
+		policy_file = fdopen(fd, "r");
+		if (!policy_file) {
+			PLOG_W("fdopen(fd=%d) for seccomp policy file '%s'", fd,
 			    nsj->njc.seccomp_policy_file().c_str());
+			close(fd);
 			kafel_ctxt_destroy(&ctxt);
 			return false;
 		}
 		LOG_D("Compiling seccomp policy from file: '%s'",
 		    nsj->njc.seccomp_policy_file().c_str());
-		kafel_set_input_file(ctxt, f);
+		kafel_set_input_file(ctxt, policy_file);
 	} else {
 		for (const auto& s : nsj->njc.seccomp_string()) {
 			combined_seccomp_policy += s;
@@ -209,7 +225,11 @@ bool preparePolicy(nsj_t* nsj) {
 		}
 	}
 
-	if (kafel_compile(ctxt, &nsj->seccomp_fprog) != 0) {
+	int compile_ret = kafel_compile(ctxt, &nsj->seccomp_fprog);
+	if (policy_file) {
+		fclose(policy_file);
+	}
+	if (compile_ret != 0) {
 		LOG_E("Could not compile policy: %s", kafel_error_msg(ctxt));
 		kafel_ctxt_destroy(&ctxt);
 		return false;
