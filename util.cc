@@ -624,7 +624,28 @@ void detachFromTTY(void) {
 	defer {
 		close(fd);
 	};
-	if (ioctl(fd, TIOCNOTTY) == -1) {
+	/*
+	 * Per tty_ioctl(4): if the caller is the session leader, TIOCNOTTY sends
+	 * SIGHUP (and SIGCONT) to the session's foreground process group - which, at
+	 * the only call site that matters (a session leader that already has a
+	 * controlling terminal, e.g. nsjail running as PID 1 of a 'docker run -it'
+	 * container), is this very process, with SIGHUP's default disposition being
+	 * to terminate it. Ignore SIGHUP around the ioctl so detaching doesn't kill
+	 * us; restore the prior disposition immediately after regardless of outcome.
+	 */
+	struct sigaction ignore_sa = {};
+	ignore_sa.sa_handler = SIG_IGN;
+	sigemptyset(&ignore_sa.sa_mask);
+	struct sigaction old_sa;
+	if (sigaction(SIGHUP, &ignore_sa, &old_sa) == -1) {
+		PLOG_W("sigaction(SIGHUP, SIG_IGN) failed, skipping TIOCNOTTY to avoid self-SIGHUP");
+		return;
+	}
+	int rv = ioctl(fd, TIOCNOTTY);
+	const int saved_errno = errno;
+	sigaction(SIGHUP, &old_sa, NULL);
+	if (rv == -1) {
+		errno = saved_errno;
 		PLOG_W("ioctl(TIOCNOTTY) failed");
 		return;
 	}

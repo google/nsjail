@@ -157,6 +157,17 @@ static bool containPrepareEnv(nsj_t* nsj, int parent_fd, pid_t expected_parent) 
 				return false;
 			}
 		}
+		/*
+		 * Being a session leader (the EPERM case above) doesn't imply having no
+		 * controlling terminal - e.g. a process started as PID 1 of its own PID
+		 * namespace (common when nsjail itself is the entrypoint of a 'docker run
+		 * -it' container) is already its own session leader, yet can still acquire
+		 * the container's allocated pty as its controlling terminal. setsid()'s own
+		 * success path already guarantees no controlling terminal; this is a no-op
+		 * then. util::detachFromTTY() exists for exactly this case (see util.cc),
+		 * it just was never called from here.
+		 */
+		util::detachFromTTY();
 	}
 	return true;
 }

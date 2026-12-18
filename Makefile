@@ -156,7 +156,7 @@ test-cmdline: $(BIN)
 	$(call run_test, ./nsjail --time_limit 0x10 --cgroup_mem_swap_max=-1 --user 1000:1000:1 --help > /dev/null, 0)
 	$(call run_test, ./nsjail -Mo --cgroup_mem_max=200 --cgroup_mem_memsw_max=100 -- /bin/true, 255)
 
-.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
+.PHONY: test test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity test-tty-detach
 # Requires Linux >= 6.3 and mount privileges. Exit 77 is a capability skip.
 test-newapi-recursive-readonly: $(BIN)
 	@./tests/newapi_recursive_readonly.sh ./nsjail; ret=$$?; \
@@ -172,13 +172,19 @@ test-mnt-prefix-env: $(BIN)
 test-mnt-flags: $(BIN)
 	@./tests/mnt_flags_test.sh ./nsjail
 
+# Needs root for namespace setup. Exit 77 is a capability skip.
+test-tty-detach: $(BIN)
+	@./tests/tty_detach_test.sh ./nsjail; ret=$$?; \
+	  if [ "$$ret" -eq 77 ]; then echo "SKIP: controlling-terminal detachment test"; \
+	  elif [ "$$ret" -ne 0 ]; then exit "$$ret"; fi
+
 tests/mount_source_anchor_test: tests/mount_source_anchor_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
 tests/mount_staging_unbindable_test: tests/mount_staging_unbindable_test.c
 	$(CC) -O2 -Wall -o $@ $<
 
-test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity
+test: $(BIN) $(TEST_BINS) test-cmdline test-newapi-recursive-readonly test-mnt-dst-symlink test-mnt-prefix-env test-mnt-flags test-nstun-tcp-capacity test-tty-detach
 	$(call run_test, ./tests/util_msg_test, 0)
 	$(call run_test, ./tests/nstun_buffer_budget_test, 0)
 	$(call run_test, ./tests/nstun_flow_limit_test, 0)
