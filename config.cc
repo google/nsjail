@@ -42,6 +42,7 @@
 #include "logs.h"
 #include "macros.h"
 #include "mnt.h"
+#include "net_traffic_rule.h"
 #include "user.h"
 #include "util.h"
 
@@ -99,6 +100,11 @@ bool parseLogLevel(const std::string& str, enum logs::llevel_t* ll) {
 }
 
 static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
+	std::string traffic_rule_err;
+	if (!net::validateTrafficRules(njc, &traffic_rule_err)) {
+		LOG_E("Invalid traffic_rule configuration: %s", traffic_rule_err.c_str());
+		return false;
+	}
 	nsj->njc.CopyFrom(njc);
 	/*
 	 * We need to copy the values from the protobuf message to the internal
