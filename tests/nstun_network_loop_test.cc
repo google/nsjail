@@ -29,6 +29,7 @@
 #include "config.pb.h"
 #include "logs.h"
 #include "nsjail.h"
+#include "nstun/encap.h"
 #include "nstun/net_defs.h"
 #include "nstun/nstun.h"
 #include "util.h"
@@ -346,6 +347,79 @@ static std::vector<uint8_t> build_ipv6_tcp_packet(const Ipv6Addr& src_ip, const 
 	return pkt;
 }
 
+static std::vector<uint8_t> build_ipv4_udp_packet(uint32_t src_ip, uint32_t dst_ip,
+    uint16_t src_port, uint16_t dst_port, std::string_view payload) {
+	const size_t udp_len = sizeof(nstun::udp_hdr) + payload.size();
+	const size_t total_len = sizeof(nstun::ip4_hdr) + udp_len;
+	std::vector<uint8_t> pkt(total_len, 0);
+
+	nstun::ip4_hdr ip = {};
+	nstun::ip4_set_ihl_version(&ip, 4, static_cast<uint8_t>(sizeof(nstun::ip4_hdr) / 4));
+	ip.tot_len = htons(static_cast<uint16_t>(total_len));
+	ip.ttl = 64;
+	ip.protocol = IPPROTO_UDP;
+	ip.saddr = src_ip;
+	ip.daddr = dst_ip;
+	ip.check = 0;
+	ip.check = nstun::compute_checksum(&ip, sizeof(ip));
+
+	/* The UDP checksum is optional over IPv4, so it stays zero. */
+	nstun::udp_hdr udp = {};
+	udp.source = htons(src_port);
+	udp.dest = htons(dst_port);
+	udp.len = htons(static_cast<uint16_t>(udp_len));
+
+	std::memcpy(pkt.data(), &ip, sizeof(ip));
+	std::memcpy(pkt.data() + sizeof(ip), &udp, sizeof(udp));
+	if (!payload.empty()) {
+		std::memcpy(pkt.data() + sizeof(ip) + sizeof(udp), payload.data(), payload.size());
+	}
+	return pkt;
+}
+
+static std::vector<uint8_t> build_ipv6_udp_packet(const Ipv6Addr& src_ip, const Ipv6Addr& dst_ip,
+    uint16_t src_port, uint16_t dst_port, std::string_view payload) {
+	const size_t udp_len = sizeof(nstun::udp_hdr) + payload.size();
+	const size_t total_len = sizeof(nstun::ip6_hdr) + udp_len;
+	std::vector<uint8_t> pkt(total_len, 0);
+
+	nstun::ip6_hdr ip = {};
+	ip.vtf = htonl(0x60000000U);
+	ip.payload_len = htons(static_cast<uint16_t>(udp_len));
+	ip.next_header = IPPROTO_UDP;
+	ip.hop_limit = 64;
+	std::memcpy(ip.saddr, src_ip.data(), nstun::IPV6_ADDR_LEN);
+	std::memcpy(ip.daddr, dst_ip.data(), nstun::IPV6_ADDR_LEN);
+
+	nstun::udp_hdr udp = {};
+	udp.source = htons(src_port);
+	udp.dest = htons(dst_port);
+	udp.len = htons(static_cast<uint16_t>(udp_len));
+
+	nstun::pseudo_hdr6 phdr = {};
+	std::memcpy(phdr.saddr, src_ip.data(), nstun::IPV6_ADDR_LEN);
+	std::memcpy(phdr.daddr, dst_ip.data(), nstun::IPV6_ADDR_LEN);
+	phdr.len = htonl(static_cast<uint32_t>(udp_len));
+	phdr.next_header = IPPROTO_UDP;
+
+	uint32_t sum = nstun::compute_checksum_part(&phdr, sizeof(phdr), 0);
+	sum = nstun::compute_checksum_part(&udp, sizeof(udp), sum);
+	if (!payload.empty()) {
+		sum = nstun::compute_checksum_part(payload.data(), payload.size(), sum);
+	}
+	udp.check = nstun::finalize_checksum(sum);
+	if (udp.check == 0) {
+		udp.check = 0xFFFF;
+	}
+
+	std::memcpy(pkt.data(), &ip, sizeof(ip));
+	std::memcpy(pkt.data() + sizeof(ip), &udp, sizeof(udp));
+	if (!payload.empty()) {
+		std::memcpy(pkt.data() + sizeof(ip) + sizeof(udp), payload.data(), payload.size());
+	}
+	return pkt;
+}
+
 struct ParsedIpv4Tcp {
 	uint32_t src_ip = 0;
 	uint32_t dst_ip = 0;
@@ -577,6 +651,116 @@ class NstunSession {
 	nsj_t nsj_{};
 	ScopedFd guest_tap_fd_;
 	nstun_context_handle* handle_ = nullptr;
+};
+
+/* Minimal SOCKS5 proxy for UDP ASSOCIATE: one TCP control listener plus the UDP relay socket. */
+class Socks5UdpProxy {
+       public:
+	bool start() {
+		tcp_listen_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+		udp_relay_.reset(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+		if (!tcp_listen_.valid() || !udp_relay_.valid()) {
+			return false;
+		}
+		return bind_loopback(tcp_listen_.get(), &tcp_port_) &&
+		       ::listen(tcp_listen_.get(), 8) == 0 &&
+		       bind_loopback(udp_relay_.get(), &udp_port_);
+	}
+
+	uint16_t port() const {
+		return tcp_port_;
+	}
+
+	/* Accepts one control connection and answers greeting and UDP ASSOCIATE. */
+	bool serve_associate() {
+		if (poll_single_fd(tcp_listen_.get(), POLLIN, kIoTimeoutMs) <= 0) {
+			return false;
+		}
+		ScopedFd ctrl(::accept4(tcp_listen_.get(), nullptr, nullptr, SOCK_CLOEXEC));
+		if (!ctrl.valid()) {
+			return false;
+		}
+		nstun::socks5_greeting greeting = {};
+		if (!read_exact(ctrl.get(), &greeting, sizeof(greeting)) ||
+		    greeting.ver != nstun::SOCKS5_VERSION) {
+			return false;
+		}
+		const uint8_t auth_reply[2] = {nstun::SOCKS5_VERSION, nstun::SOCKS5_AUTH_NONE};
+		if (::send(ctrl.get(), auth_reply, sizeof(auth_reply), MSG_NOSIGNAL) !=
+		    static_cast<ssize_t>(sizeof(auth_reply))) {
+			return false;
+		}
+		nstun::socks5_req req = {};
+		if (!read_exact(ctrl.get(), &req, sizeof(req)) ||
+		    req.cmd != nstun::SOCKS5_CMD_UDP_ASSOCIATE) {
+			return false;
+		}
+		nstun::socks5_req reply = {};
+		reply.ver = nstun::SOCKS5_VERSION;
+		reply.cmd = nstun::SOCKS5_REP_SUCCESS;
+		reply.atyp = nstun::SOCKS5_ATYP_IPV4;
+		reply.dst_ip4 = htonl(INADDR_LOOPBACK);
+		reply.dst_port = htons(udp_port_);
+		if (::send(ctrl.get(), &reply, sizeof(reply), MSG_NOSIGNAL) !=
+		    static_cast<ssize_t>(sizeof(reply))) {
+			return false;
+		}
+		/* Closing the control connection destroys the flow, so keep it open. */
+		ctrl_conns_.push_back(std::move(ctrl));
+		return true;
+	}
+
+	bool recv_datagram(std::vector<uint8_t>* out) {
+		if (poll_single_fd(udp_relay_.get(), POLLIN, kIoTimeoutMs) <= 0) {
+			return false;
+		}
+		std::vector<uint8_t> buf(nstun::NSTUN_MTU + 64);
+		ssize_t n = ::recv(udp_relay_.get(), buf.data(), buf.size(), 0);
+		if (n < 0) {
+			return false;
+		}
+		buf.resize(static_cast<size_t>(n));
+		*out = std::move(buf);
+		return true;
+	}
+
+       private:
+	static bool bind_loopback(int fd, uint16_t* port) {
+		struct sockaddr_in addr = {};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+			return false;
+		}
+		socklen_t len = sizeof(addr);
+		if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &len) != 0) {
+			return false;
+		}
+		*port = ntohs(addr.sin_port);
+		return true;
+	}
+
+	static bool read_exact(int fd, void* buf, size_t len) {
+		auto* p = static_cast<uint8_t*>(buf);
+		while (len > 0) {
+			if (poll_single_fd(fd, POLLIN, kIoTimeoutMs) <= 0) {
+				return false;
+			}
+			ssize_t n = ::recv(fd, p, len, 0);
+			if (n <= 0) {
+				return false;
+			}
+			p += n;
+			len -= static_cast<size_t>(n);
+		}
+		return true;
+	}
+
+	ScopedFd tcp_listen_;
+	ScopedFd udp_relay_;
+	uint16_t tcp_port_ = 0;
+	uint16_t udp_port_ = 0;
+	std::vector<ScopedFd> ctrl_conns_;
 };
 
 /* Real AF_INET (127.0.0.1) or AF_INET6 (::1) loopback TCP echo server with
@@ -1549,6 +1733,78 @@ static void test_malformed_ipv6_tcp_frames_ignored() {
 	session.stop();
 }
 
+/* Datagrams queued while the SOCKS5 UDP ASSOCIATE is pending are flushed once it completes.
+ * An empty datagram must reach the relay as a bare SOCKS5 header. */
+static void test_socks5_udp_queue_flush_with_empty_datagram() {
+	Socks5UdpProxy proxy;
+	CHECK(proxy.start());
+
+	constexpr uint16_t kRemotePort = 5353;
+	constexpr uint16_t kGuestPort4 = 43100;
+	constexpr uint16_t kGuestPort6 = 43101;
+	constexpr std::string_view kPayload = "queued";
+
+	NstunSession session;
+	auto* un = session.mutable_user_net();
+	for (bool ipv6 : {false, true}) {
+		auto* rule = ipv6 ? un->add_rule6() : un->add_rule4();
+		rule->set_direction(NstunRule::GUEST_TO_HOST);
+		rule->set_action(NstunRule::ENCAP_SOCKS5);
+		rule->set_proto(NstunRule::UDP);
+		rule->set_redirect_ip("127.0.0.1");
+		rule->set_redirect_port(proxy.port());
+	}
+	CHECK(session.start());
+
+	const uint32_t guest_ip4 = must_parse_ip4(kGuestIp4Str);
+	const uint32_t remote_ip4 = must_parse_ip4(kRemoteIp4Str);
+	const Ipv6Addr guest_ip6 = must_parse_ip6(kGuestIp6Str);
+	const Ipv6Addr remote_ip6 = must_parse_ip6(kRemoteIp6Str);
+
+	/* IPv4: both datagrams reach the flow before the proxy answers, so both are queued. */
+	CHECK(send_tap_frame(session.guest_tap_fd(),
+	    build_ipv4_udp_packet(guest_ip4, remote_ip4, kGuestPort4, kRemotePort, "")));
+	CHECK(send_tap_frame(session.guest_tap_fd(),
+	    build_ipv4_udp_packet(guest_ip4, remote_ip4, kGuestPort4, kRemotePort, kPayload)));
+	CHECK(proxy.serve_associate());
+
+	std::vector<uint8_t> dgram;
+	CHECK(proxy.recv_datagram(&dgram));
+	CHECK(dgram.size() == sizeof(nstun::socks5_udp_hdr));
+	nstun::socks5_udp_hdr hdr4 = {};
+	std::memcpy(&hdr4, dgram.data(), sizeof(hdr4));
+	CHECK(hdr4.atyp == nstun::SOCKS5_ATYP_IPV4);
+	CHECK(hdr4.dst_ip4 == remote_ip4);
+	CHECK(ntohs(hdr4.dst_port) == kRemotePort);
+
+	CHECK(proxy.recv_datagram(&dgram));
+	CHECK(dgram.size() == sizeof(nstun::socks5_udp_hdr) + kPayload.size());
+	CHECK(std::string_view(reinterpret_cast<const char*>(dgram.data()) + sizeof(hdr4),
+		  kPayload.size()) == kPayload);
+
+	/* IPv6 uses its own flow, header and flush branch. */
+	CHECK(send_tap_frame(session.guest_tap_fd(),
+	    build_ipv6_udp_packet(guest_ip6, remote_ip6, kGuestPort6, kRemotePort, "")));
+	CHECK(send_tap_frame(session.guest_tap_fd(),
+	    build_ipv6_udp_packet(guest_ip6, remote_ip6, kGuestPort6, kRemotePort, kPayload)));
+	CHECK(proxy.serve_associate());
+
+	CHECK(proxy.recv_datagram(&dgram));
+	CHECK(dgram.size() == sizeof(nstun::socks5_udp_hdr6));
+	nstun::socks5_udp_hdr6 hdr6 = {};
+	std::memcpy(&hdr6, dgram.data(), sizeof(hdr6));
+	CHECK(hdr6.atyp == nstun::SOCKS5_ATYP_IPV6);
+	CHECK(std::memcmp(hdr6.dst_ip6, remote_ip6.data(), nstun::IPV6_ADDR_LEN) == 0);
+	CHECK(ntohs(hdr6.dst_port) == kRemotePort);
+
+	CHECK(proxy.recv_datagram(&dgram));
+	CHECK(dgram.size() == sizeof(nstun::socks5_udp_hdr6) + kPayload.size());
+	CHECK(std::string_view(reinterpret_cast<const char*>(dgram.data()) + sizeof(hdr6),
+		  kPayload.size()) == kPayload);
+
+	session.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1559,5 +1815,6 @@ int main() {
 	test_ipv6_outbound_redirect_round_trip_through_network_loop();
 	test_ipv6_inbound_host_to_guest_through_network_loop();
 	test_malformed_ipv6_tcp_frames_ignored();
+	test_socks5_udp_queue_flush_with_empty_datagram();
 	return 0;
 }
