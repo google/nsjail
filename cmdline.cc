@@ -520,9 +520,15 @@ void setupUsers(nsj_t* nsj) {
 	}
 }
 
+static bool isValidMACVlanMode(const std::string& mode) {
+	return strcasecmp(mode.c_str(), "private") == 0 ||
+	       strcasecmp(mode.c_str(), "vepa") == 0 ||
+	       strcasecmp(mode.c_str(), "bridge") == 0 ||
+	       strcasecmp(mode.c_str(), "passthru") == 0;
+}
+
 std::string parseMACVlanMode(const char* optarg) {
-	if (strcasecmp(optarg, "private") != 0 && strcasecmp(optarg, "vepa") != 0 &&
-	    strcasecmp(optarg, "bridge") != 0 && strcasecmp(optarg, "passthru") != 0) {
+	if (!isValidMACVlanMode(optarg)) {
 		LOG_F("macvlan mode can only be one of the values: "
 		      "'private'/'vepa'/'bridge'/'passthru' ('%s' "
 		      "provided).",
@@ -1204,6 +1210,18 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	if (nsj->njc.memory_deny_write_execute() && nsj->njc.persona_read_implies_exec()) {
 		LOG_E("--memory_deny_write_execute cannot be combined with "
 		      "--persona_read_implies_exec");
+		return nullptr;
+	}
+
+	if (nsj->njc.macvlan_iface().empty()) {
+		if (nsj->njc.has_macvlan_vs_ip() || nsj->njc.has_macvlan_vs_nm() ||
+		    nsj->njc.has_macvlan_vs_gw() || nsj->njc.has_macvlan_vs_ma() ||
+		    nsj->njc.has_macvlan_vs_mo()) {
+			LOG_E("macvlan_vs_* options require macvlan_iface");
+			return nullptr;
+		}
+	} else if (!isValidMACVlanMode(nsj->njc.macvlan_vs_mo())) {
+		LOG_E("Invalid macvlan_vs_mo mode: %s", QC(nsj->njc.macvlan_vs_mo()));
 		return nullptr;
 	}
 

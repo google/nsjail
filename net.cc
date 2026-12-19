@@ -161,6 +161,7 @@ static bool cloneIface(nsj_t* nsj, struct nl_sock* sk, struct nl_cache* link_cac
 		if ((err = nl_addr_parse(nsj->njc.macvlan_vs_ma().c_str(), AF_LLC, &nladdr)) < 0) {
 			LOG_E("nl_addr_parse('%s', AF_LLC) failed: %s",
 			    nsj->njc.macvlan_vs_ma().c_str(), nl_geterror(err));
+			rtnl_link_put(rmv);
 			return false;
 		}
 		rtnl_link_set_addr(rmv, nladdr);
@@ -171,6 +172,8 @@ static bool cloneIface(nsj_t* nsj, struct nl_sock* sk, struct nl_cache* link_cac
 		 rmv, rtnl_link_macvlan_str2mode(nsj->njc.macvlan_vs_mo().c_str()))) < 0) {
 		LOG_E("rtnl_link_macvlan_set_mode(mode:'%s') failed: %s",
 		    nsj->njc.macvlan_vs_mo().c_str(), nl_geterror(err));
+		rtnl_link_put(rmv);
+		return false;
 	}
 
 	if ((err = rtnl_link_add(sk, rmv, NLM_F_CREATE)) < 0) {
