@@ -1,6 +1,7 @@
 #include "unotify/syscall.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <sys/stat.h>
@@ -21,6 +22,7 @@
 
 #include "logs.h"
 #include "macros.h"
+#include "missing_defs.h"
 #include "unotify/syscall_defs.h"
 #include "util.h"
 
@@ -223,11 +225,7 @@ static std::string getAccessMode(int mode) {
 	return acc;
 }
 
-static Stat_Path_Type getStatInfo(const std::string& path) {
-	struct stat st;
-	if (lstat(path.c_str(), &st) == -1) {
-		return Stat_Path_Type_NONEXISTENT;
-	}
+static Stat_Path_Type statToPathType(const struct stat& st) {
 	if (S_ISREG(st.st_mode)) return Stat_Path_Type_REGULAR;
 	if (S_ISDIR(st.st_mode)) return Stat_Path_Type_DIR;
 	if (S_ISCHR(st.st_mode)) return Stat_Path_Type_CHR;
@@ -236,6 +234,102 @@ static Stat_Path_Type getStatInfo(const std::string& path) {
 	if (S_ISLNK(st.st_mode)) return Stat_Path_Type_LINK;
 	if (S_ISSOCK(st.st_mode)) return Stat_Path_Type_SOCK;
 	return Stat_Path_Type_UNKNOWN;
+}
+
+static Stat_Path_Type getStatInfo(const std::string& path) {
+	struct stat st;
+	if (lstat(path.c_str(), &st) == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	return statToPathType(st);
+}
+
+/*
+ * Open a jail-relative path beneath root_fd without letting an intermediate
+ * symlink or ".." component resolve outside that root. openat2(RESOLVE_IN_ROOT)
+ * rewrites absolute symlink targets and clamps ".." to root_fd; older kernels
+ * fall back to a conservative O_NOFOLLOW component walk that rejects "."/"..".
+ */
+static int openInJailRoot(int root_fd, const std::string& rel) {
+	if (rel.empty()) {
+		return TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+	}
+	struct open_how how = {};
+	how.flags = O_PATH | O_CLOEXEC;
+	how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+	int fd = (int)util::syscall(__NR_openat2, (uintptr_t)root_fd, (uintptr_t)rel.c_str(),
+	    (uintptr_t)&how, (uintptr_t)sizeof(how));
+	if (fd >= 0) {
+		return fd;
+	}
+	if (errno != ENOSYS && errno != EINVAL) {
+		return -1;
+	}
+	int cur = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+	if (cur == -1) {
+		return -1;
+	}
+	for (const auto& component : util::strSplit(rel, '/')) {
+		if (component.empty()) {
+			continue;
+		}
+		if (component == "." || component == "..") {
+			close(cur);
+			return -1;
+		}
+		int next = TEMP_FAILURE_RETRY(
+		    openat(cur, component.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
+		close(cur);
+		if (next == -1) {
+			return -1;
+		}
+		cur = next;
+	}
+	return cur;
+}
+
+static Stat_Path_Type getStatInfoInJailRoot(int root_fd, const std::string& path) {
+	std::string rel(util::stripLeadingSlashes(path.c_str()));
+	while (rel.size() > 1 && rel.back() == '/') {
+		rel.pop_back();
+	}
+	struct stat st;
+	if (rel.empty() || rel == ".") {
+		return fstatat(root_fd, ".", &st, AT_SYMLINK_NOFOLLOW) == 0
+			   ? statToPathType(st)
+			   : Stat_Path_Type_NONEXISTENT;
+	}
+	size_t last_slash = rel.find_last_of('/');
+	std::string parent =
+	    (last_slash == std::string::npos) ? "" : rel.substr(0, last_slash);
+	std::string base =
+	    (last_slash == std::string::npos) ? rel : rel.substr(last_slash + 1);
+	if (base.empty() || base == "." || base == "..") {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	int parent_fd = openInJailRoot(root_fd, parent);
+	if (parent_fd == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	defer {
+		close(parent_fd);
+	};
+	if (fstatat(parent_fd, base.c_str(), &st, AT_SYMLINK_NOFOLLOW) == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	return statToPathType(st);
+}
+
+static Stat_Path_Type getJailStatInfo(pid_t pid, const std::string& path) {
+	int root_fd = TEMP_FAILURE_RETRY(
+	    open(("/proc/" + std::to_string(pid) + "/root").c_str(), O_PATH | O_CLOEXEC));
+	if (root_fd == -1) {
+		return Stat_Path_Type_NONEXISTENT;
+	}
+	defer {
+		close(root_fd);
+	};
+	return getStatInfoInJailRoot(root_fd, path);
 }
 
 static void populatePathInfo(pid_t pid, int dirfd, uint64_t addr, PathInfoRecord* out_rec) {
@@ -326,8 +420,7 @@ static void parseSockaddr(struct seccomp_notif* req, SyscallRecord* rec, uint64_
 			/* Also populate FS tracking for UNIX socket paths */
 			rec->res.has_net_path = true;
 			rec->res.net_path.path = abs_path;
-			rec->res.net_path.jail_type =
-			    getStatInfo("/proc/" + std::to_string(req->pid) + "/root" + abs_path);
+			rec->res.net_path.jail_type = getJailStatInfo(req->pid, abs_path);
 			rec->res.net_path.main_type = getStatInfo(abs_path);
 		} else {
 			/* Abstract socket, all bytes after the leading NUL make up the name */
