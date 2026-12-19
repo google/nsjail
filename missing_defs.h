@@ -462,6 +462,23 @@ struct mount_attr {
 #define AT_RECURSIVE 0x8000
 #endif
 
+/*
+ * openat2(2), struct open_how and RESOLVE_* (Linux >= 5.6). If the header is
+ * absent, provide the definitions together.
+ */
+#if !defined(__NR_openat2)
+#define __NR_openat2 437
+#endif
+#if !defined(RESOLVE_IN_ROOT)
+#define RESOLVE_IN_ROOT 0x10
+#define RESOLVE_NO_MAGICLINKS 0x02
+struct open_how {
+	__u64 flags;
+	__u64 mode;
+	__u64 resolve;
+};
+#endif
+
 /* =========================================================================
  * Mount flags
  * ========================================================================= */
