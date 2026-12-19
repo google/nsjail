@@ -423,10 +423,17 @@ static std::string argFromVec(const std::vector<std::string>& vec, size_t pos) {
 
 static bool parseMappingCount(const char* option, const std::string& arg, size_t* count) {
 	if (arg.empty()) {
-		*count = 0;
+		*count = 1;
 		return true;
 	}
-	return parseUnsignedOption(option, arg.c_str(), count);
+	if (!parseUnsignedOption(option, arg.c_str(), count)) {
+		return false;
+	}
+	if (*count < 1) {
+		LOG_E("Mapping count for --%s must be at least 1", option);
+		return false;
+	}
+	return true;
 }
 
 static bool setupArgv(nsj_t* nsj, int argc, char** argv, int optind) {
