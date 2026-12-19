@@ -552,6 +552,11 @@ pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err) {
 	}
 	int child_fd = sv[0];
 	int parent_fd = sv[1];
+	if (!util::ensureFdAboveStdio(&child_fd) || !util::ensureFdAboveStdio(&parent_fd)) {
+		close(child_fd);
+		close(parent_fd);
+		return -1;
+	}
 
 	pid_t pid = cloneProc(flags, SIGCHLD);
 	if (pid == 0) {

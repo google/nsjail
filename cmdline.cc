@@ -462,6 +462,11 @@ static bool setupArgv(nsj_t* nsj, int argc, char** argv, int optind) {
 			PLOG_W("Couldn't open %s file", QC(nsj->njc.exec_bin().path()));
 			return false;
 		}
+		if (!util::ensureFdAboveStdio(&nsj->exec_fd)) {
+			close(nsj->exec_fd);
+			nsj->exec_fd = -1;
+			return false;
+		}
 	}
 	return true;
 }
