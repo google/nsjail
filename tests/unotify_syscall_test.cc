@@ -9,13 +9,17 @@
 #include <fcntl.h>
 #include <linux/seccomp.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -120,6 +124,138 @@ static void testUnixPathname() {
 	EXPECT(rec.res.has_net);
 	EXPECT(rec.res.net_endpoint == "/run/nsjail-test.sock");
 	EXPECT(rec.res.net_path.path == "/run/nsjail-test.sock");
+}
+
+static void testUnixPathnameJailContainment() {
+	if (geteuid() != 0) {
+		return;
+	}
+	char root_tmpl[] = "/tmp/nsjail-unotify-jail.XXXXXX";
+	char* root = mkdtemp(root_tmpl);
+	if (root == nullptr) {
+		perror("mkdtemp");
+		failures++;
+		return;
+	}
+	const std::string root_str(root);
+	const std::string escape_path = root_str + "/escape";
+	const std::string inside_path = root_str + "/inside.txt";
+	if (symlink("/", escape_path.c_str()) != 0) {
+		perror("symlink");
+		rmdir(root);
+		failures++;
+		return;
+	}
+	int inside_fd = open(inside_path.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+	if (inside_fd == -1) {
+		perror("open inside.txt");
+		unlink(escape_path.c_str());
+		rmdir(root);
+		failures++;
+		return;
+	}
+	close(inside_fd);
+
+	void* shared = mmap(nullptr, sizeof(struct sockaddr_un), PROT_READ | PROT_WRITE,
+	    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (shared == MAP_FAILED) {
+		perror("mmap");
+		unlink(escape_path.c_str());
+		unlink(inside_path.c_str());
+		rmdir(root);
+		failures++;
+		return;
+	}
+
+	int ready_pipe[2] = {-1, -1};
+	if (pipe(ready_pipe) != 0) {
+		perror("pipe");
+		munmap(shared, sizeof(struct sockaddr_un));
+		unlink(escape_path.c_str());
+		unlink(inside_path.c_str());
+		rmdir(root);
+		failures++;
+		return;
+	}
+
+	pid_t child = fork();
+	if (child == -1) {
+		perror("fork");
+		close(ready_pipe[0]);
+		close(ready_pipe[1]);
+		munmap(shared, sizeof(struct sockaddr_un));
+		unlink(escape_path.c_str());
+		unlink(inside_path.c_str());
+		rmdir(root);
+		failures++;
+		return;
+	}
+	if (child == 0) {
+		close(ready_pipe[0]);
+		if (chroot(root) != 0 || chdir("/") != 0) {
+			_exit(2);
+		}
+		char ready = 'R';
+		if (write(ready_pipe[1], &ready, 1) != 1) {
+			_exit(3);
+		}
+		for (;;) {
+			pause();
+		}
+	}
+	close(ready_pipe[1]);
+	char ready = 0;
+	if (read(ready_pipe[0], &ready, 1) != 1) {
+		close(ready_pipe[0]);
+		kill(child, SIGKILL);
+		waitpid(child, nullptr, 0);
+		munmap(shared, sizeof(struct sockaddr_un));
+		unlink(escape_path.c_str());
+		unlink(inside_path.c_str());
+		rmdir(root);
+		failures++;
+		return;
+	}
+	close(ready_pipe[0]);
+
+	auto decode_path = [&](const char* path) {
+		auto* sun = reinterpret_cast<struct sockaddr_un*>(shared);
+		memset(sun, 0, sizeof(*sun));
+		sun->sun_family = AF_UNIX;
+		strncpy(sun->sun_path, path, sizeof(sun->sun_path) - 1);
+		socklen_t len = offsetof(struct sockaddr_un, sun_path) + strlen(sun->sun_path) + 1;
+		struct seccomp_notif req = {};
+		req.pid = child;
+		req.data.nr = __NR_connect;
+		req.data.args[0] = (uint64_t)-1;
+		req.data.args[1] = (uintptr_t)sun;
+		req.data.args[2] = len;
+		unotify::SyscallRecord rec;
+		unotify::parseSyscall(&req, &rec);
+		return rec;
+	};
+
+	/* An intermediate symlink to "/" inside the jail must not resolve to host /etc. */
+	auto escaped = decode_path("/escape/etc/passwd");
+	EXPECT(escaped.res.has_net_path);
+	EXPECT(escaped.res.net_path.jail_type == unotify::Stat_Path_Type_NONEXISTENT);
+
+	/* ".." components must be clamped to the jail root, not walk out of it. */
+	auto dotdot = decode_path("/../../etc/passwd");
+	EXPECT(dotdot.res.has_net_path);
+	EXPECT(dotdot.res.net_path.jail_type == unotify::Stat_Path_Type_NONEXISTENT);
+
+	/* Positive control: a real path inside the jail is still classified. */
+	auto control = decode_path("/inside.txt");
+	EXPECT(control.res.has_net_path);
+	EXPECT(control.res.net_path.jail_type == unotify::Stat_Path_Type_REGULAR);
+
+	kill(child, SIGKILL);
+	waitpid(child, nullptr, 0);
+	munmap(shared, sizeof(struct sockaddr_un));
+	unlink(escape_path.c_str());
+	unlink(inside_path.c_str());
+	rmdir(root);
 }
 
 static void testUnixUnnamed() {
@@ -304,6 +440,7 @@ int main() {
 	testUnixAbstractMaxLength();
 	testUnixPathnameUnterminated();
 	testUnixPathname();
+	testUnixPathnameJailContainment();
 	testUnixUnnamed();
 	testInet();
 	testInet6();
