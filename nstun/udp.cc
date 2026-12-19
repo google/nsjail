@@ -224,7 +224,7 @@ static void handle_udp_tcp_connecting(Context* ctx, UdpFlow* flow, uint32_t even
 
 static void handle_udp_socks5_greeting(Context* ctx, UdpFlow* flow, uint32_t events) {
 	int fd = flow->tcp_fd;
-	socks5_auth_reply reply;
+	socks5_auth_reply reply = {};
 	ssize_t n = recv(fd, &reply, sizeof(reply), MSG_PEEK | MSG_DONTWAIT);
 	if (n <= 0) {
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
@@ -232,7 +232,11 @@ static void handle_udp_socks5_greeting(Context* ctx, UdpFlow* flow, uint32_t eve
 		return;
 	}
 	if (n < (ssize_t)sizeof(reply)) return;
-	recv(fd, &reply, sizeof(reply), MSG_DONTWAIT);
+	ssize_t r = recv(fd, &reply, sizeof(reply), MSG_DONTWAIT);
+	if (r != (ssize_t)sizeof(reply)) {
+		udp_destroy_flow(ctx, flow);
+		return;
+	}
 	if (!nstun::parse_socks5_auth_reply(std::span<const uint8_t>(
 		reinterpret_cast<const uint8_t*>(&reply), sizeof(reply)))) {
 		udp_destroy_flow(ctx, flow);
@@ -247,39 +251,46 @@ static void handle_udp_socks5_greeting(Context* ctx, UdpFlow* flow, uint32_t eve
 
 static void handle_udp_socks5_associate(Context* ctx, UdpFlow* flow, uint32_t events) {
 	int fd = flow->tcp_fd;
-	socks5_req req = {};
-	ssize_t n = recv(fd, &req, sizeof(req), MSG_PEEK | MSG_DONTWAIT);
+	socks5_max_buf peek_buf = {};
+	ssize_t n = recv(fd, &peek_buf, sizeof(peek_buf), MSG_PEEK | MSG_DONTWAIT);
 	if (n <= 0) {
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
 		udp_destroy_flow(ctx, flow);
 		return;
 	}
 	if (n < 4) return;
-	if (req.ver != SOCKS5_VERSION || req.cmd != SOCKS5_REP_SUCCESS) {
+	const auto* req = reinterpret_cast<const socks5_req*>(&peek_buf);
+	if (req->ver != SOCKS5_VERSION || req->cmd != SOCKS5_REP_SUCCESS) {
 		udp_destroy_flow(ctx, flow);
 		return;
 	}
 
 	size_t expected_len = 0;
-	if (req.atyp == SOCKS5_ATYP_IPV4) {
+	if (req->atyp == SOCKS5_ATYP_IPV4) {
 		expected_len = sizeof(socks5_req); /* header+ip4+port */
-	} else if (req.atyp == SOCKS5_ATYP_IPV6) {
+	} else if (req->atyp == SOCKS5_ATYP_IPV6) {
 		expected_len = sizeof(socks5_req6); /* header+ip6+port */
-	} else if (req.atyp == SOCKS5_ATYP_DOMAIN) {
-		socks5_max_buf buf;
-		n = recv(fd, &buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+	} else if (req->atyp == SOCKS5_ATYP_DOMAIN) {
 		if (n < 5) return;
-		socks5_req_domain* dreq = reinterpret_cast<socks5_req_domain*>(&buf);
-		expected_len = 5 + dreq->domain_len + 2;
+		const auto* dreq = reinterpret_cast<const socks5_req_domain*>(&peek_buf);
+		expected_len = 5 + static_cast<size_t>(dreq->domain_len) + 2;
 	} else {
 		udp_destroy_flow(ctx, flow);
 		return;
 	}
 
+	if (expected_len > sizeof(socks5_max_buf)) {
+		udp_destroy_flow(ctx, flow);
+		return;
+	}
 	if ((size_t)n < expected_len) return;
 
-	socks5_max_buf buf;
-	recv(fd, &buf, expected_len, MSG_DONTWAIT);
+	socks5_max_buf buf = {};
+	ssize_t r = recv(fd, &buf, expected_len, MSG_DONTWAIT);
+	if (r != (ssize_t)expected_len) {
+		udp_destroy_flow(ctx, flow);
+		return;
+	}
 
 	nstun::Socks5Reply res;
 	if (!nstun::parse_socks5_connect_reply(
@@ -392,6 +403,14 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 	}
 
 	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(payload.data());
+	uint16_t udp_len = ntohs(udp->len);
+	if (udp_len < sizeof(udp_hdr) || udp_len > payload.size()) {
+		LOG_D("Invalid IPv4 UDP length (%u, available=%zu), dropping", udp_len,
+		    payload.size());
+		return;
+	}
+	payload = payload.first(udp_len);
+
 	uint16_t guest_port = ntohs(udp->source);
 	uint16_t dest_port = ntohs(udp->dest);
 
@@ -888,6 +907,14 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 	if (payload.size() < sizeof(udp_hdr)) return;
 
 	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(payload.data());
+	uint16_t udp_len = ntohs(udp->len);
+	if (udp_len < sizeof(udp_hdr) || udp_len > payload.size()) {
+		LOG_D("Invalid IPv6 UDP length (%u, available=%zu), dropping", udp_len,
+		    payload.size());
+		return;
+	}
+	payload = payload.first(udp_len);
+
 	uint16_t guest_port = ntohs(udp->source);
 	uint16_t dest_port = ntohs(udp->dest);
 
