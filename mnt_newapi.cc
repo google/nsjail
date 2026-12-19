@@ -351,12 +351,10 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 			}
 		}
 		if (mnt_fd < 0) {
-			static bool warned = false;
-			if (!warned) {
-				warned = true;
-				LOG_W("open_tree(source fd) failed, falling back to the source path");
-			}
-			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
+			PLOG_W("open_tree(source fd=%d, '%s') failed, refusing to fall back to "
+			       "unverified source path",
+			    mpt->src_fd, QC(mpt->src));
+			return false;
 		}
 	} else {
 		mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
@@ -559,10 +557,12 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 		mpt.src_fd = TEMP_FAILURE_RETRY(open(mpt.src.c_str(), O_PATH | O_CLOEXEC));
 		if (mpt.src_fd == -1) {
 			PLOG_W("open('%s', O_PATH | O_CLOEXEC) for bind source", QC(mpt.src));
+			return false;
 		} else if (fstat(mpt.src_fd, &st) == -1) {
 			PLOG_W("fstat('%s') for bind source", QC(mpt.src));
 			close(mpt.src_fd);
 			mpt.src_fd = -1;
+			return false;
 		} else {
 			src_stat_ok = true;
 			src_is_dir = S_ISDIR(st.st_mode);
