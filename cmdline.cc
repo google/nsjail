@@ -1207,6 +1207,21 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		return nullptr;
 	}
 
+	if (!nsj->njc.clone_newuser()) {
+		for (const auto& uid : nsj->uids) {
+			if (uid.is_newidmap) {
+				LOG_E("uidmap use_newidmap requires CLONE_NEWUSER");
+				return nullptr;
+			}
+		}
+		for (const auto& gid : nsj->gids) {
+			if (gid.is_newidmap) {
+				LOG_E("gidmap use_newidmap requires CLONE_NEWUSER");
+				return nullptr;
+			}
+		}
+	}
+
 	if (nsj->njc.daemon() && !logs::logSet()) {
 		logs::logFile(_LOG_DEFAULT_FILE, STDERR_FILENO);
 	}
