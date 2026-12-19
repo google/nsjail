@@ -1210,6 +1210,46 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	if (nsj->njc.daemon() && !logs::logSet()) {
 		logs::logFile(_LOG_DEFAULT_FILE, STDERR_FILENO);
 	}
+
+	/*
+	 * Network configuration that requires a child network namespace must not be
+	 * silently ignored when CLONE_NEWNET is disabled. Likewise, the EXECVE mode
+	 * has no parent-side netns/interface setup phase, so reject user_net and
+	 * interface-move/macvlan options there instead of quietly skipping them.
+	 */
+	if (!nsj->njc.clone_newnet()) {
+		if (nsj->njc.has_user_net()) {
+			LOG_E("user_net requires CLONE_NEWNET");
+			return nullptr;
+		}
+		if (!nsj->njc.iface_own().empty()) {
+			LOG_E("iface_own requires CLONE_NEWNET");
+			return nullptr;
+		}
+		if (!nsj->njc.macvlan_iface().empty()) {
+			LOG_E("macvlan_iface requires CLONE_NEWNET");
+			return nullptr;
+		}
+		if (nsj->njc.traffic_rule_size() > 0) {
+			LOG_E("traffic_rule requires CLONE_NEWNET");
+			return nullptr;
+		}
+	}
+	if (nsj->njc.mode() == nsjail::Mode::EXECVE) {
+		if (nsj->njc.has_user_net()) {
+			LOG_E("user_net is not supported in MODE_STANDALONE_EXECVE (-Me)");
+			return nullptr;
+		}
+		if (!nsj->njc.iface_own().empty()) {
+			LOG_E("iface_own is not supported in MODE_STANDALONE_EXECVE (-Me)");
+			return nullptr;
+		}
+		if (!nsj->njc.macvlan_iface().empty()) {
+			LOG_E("macvlan_iface is not supported in MODE_STANDALONE_EXECVE (-Me)");
+			return nullptr;
+		}
+	}
+
 	if (!setupMounts(nsj.get())) {
 		return nullptr;
 	}
