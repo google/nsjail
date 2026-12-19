@@ -95,6 +95,12 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 		return false;
 	}
 
+	if (proto.is_bind() && !proto.is_symlink() && mpt.src.empty() &&
+	    proto.src_content().empty()) {
+		LOG_E("Bind mount destination %s has an empty source path", QC(mpt.dst));
+		return false;
+	}
+
 	mpt.flags = proto.rw() ? 0 : (uintptr_t)MS_RDONLY;
 	if (proto.is_bind()) {
 		mpt.flags |= MS_BIND | MS_REC | MS_PRIVATE;
