@@ -1218,6 +1218,16 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	}
 	setupUsers(nsj.get());
 
+	if (!nsj->njc.seccomp_unotify_report().empty() && !nsj->njc.seccomp_unotify()) {
+		LOG_E("--seccomp_unotify_report requires --seccomp_unotify");
+		return nullptr;
+	}
+	if (nsj->njc.seccomp_log() && nsj->njc.seccomp_policy_file().empty() &&
+	    nsj->njc.seccomp_string().empty()) {
+		LOG_E("--seccomp_log requires a seccomp policy");
+		return nullptr;
+	}
+
 	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0 &&
 	    nsj->njc.cgroup_mem_swap_max() >= (ssize_t)0) {
 		LOG_F("cannot set both cgroup_mem_memsw_max and cgroup_mem_swap_max");
