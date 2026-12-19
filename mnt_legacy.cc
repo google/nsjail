@@ -651,6 +651,7 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 			return false;
 		}
 
+		bool nested_ok = true;
 		char* line = nullptr;
 		size_t len = 0;
 		const std::string prefix = dst_path + "/";
@@ -677,14 +678,19 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 			}
 			if (mp != dst_path && mp.compare(0, prefix.size(), prefix) == 0 &&
 			    !remountOne(mp, mpt)) {
-				/* Best-effort; remountOne logs any submount it cannot re-flag */
+				LOG_E("Failed to apply mount flags to nested mount %s", QC(mp));
+				nested_ok = false;
 			}
 		}
 		if (ferror(f)) {
 			PLOG_W("reading '/proc/self/mountinfo'");
+			nested_ok = false;
 		}
 		free(line);
 		fclose(f);
+		if (!nested_ok) {
+			return false;
+		}
 	}
 	return true;
 }
