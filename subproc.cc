@@ -147,6 +147,7 @@ static bool resetEnv(void) {
 }
 
 static const char kSubprocErrorChar = 'E';
+static const char kSubprocGroupsClearedChar = 'G';
 
 static const std::string concatArgs(const std::vector<const char*>& argv) {
 	std::string ret;
@@ -182,6 +183,10 @@ static void newProc(
 		return;
 	}
 
+	if (!user::clearSupplementaryGroups(nsj)) {
+		LOG_E("Couldn't clear supplementary groups");
+		return;
+	}
 	if (pipefd == -1) {
 		if (!user::initNsFromParent(nsj, getpid())) {
 			LOG_E("Couldn't initialize net user namespace");
@@ -198,6 +203,11 @@ static void newProc(
 		}
 	} else {
 		if (pipefd != -1) {
+			if (!util::writeToFd(pipefd, &kSubprocGroupsClearedChar,
+			        sizeof(kSubprocGroupsClearedChar))) {
+				LOG_E("Couldn't signal supplementary-group cleanup");
+				return;
+			}
 			if (!net::initChildPreSync(nsj, pipefd)) {
 				return;
 			}
@@ -472,6 +482,13 @@ void killAndReapAll(nsj_t* nsj, int signal) {
 }
 
 static bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
+	char groupsClearedChar;
+	if (util::readFromFd(pipefd, &groupsClearedChar, sizeof(groupsClearedChar)) !=
+	        sizeof(groupsClearedChar) ||
+	    groupsClearedChar != kSubprocGroupsClearedChar) {
+		LOG_E("Child did not confirm supplementary-group cleanup for pid=%d", pid);
+		return false;
+	}
 	if (!net::initParent(nsj, pid, pipefd)) {
 		LOG_E("Couldn't initialize net namespace for pid=%d", pid);
 		return false;

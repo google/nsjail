@@ -38,6 +38,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <limits>
 
 #include "logs.h"
@@ -106,6 +107,52 @@ static bool hasGidMapSelf(nsj_t* nsj) {
 
 static bool shouldDenySetGroups(nsj_t* nsj) {
 	return nsj->njc.clone_newuser() && nsj->orig_euid != 0 && hasGidMapSelf(nsj);
+}
+
+static bool supplementaryGroupsMatch(const std::vector<gid_t>& expected) {
+	const int count = getgroups(0, nullptr);
+	if (count == -1) {
+		PLOG_E("getgroups(0, nullptr)");
+		return false;
+	}
+	std::vector<gid_t> actual(count);
+	if (count > 0 && getgroups(count, actual.data()) == -1) {
+		PLOG_E("getgroups(%d)", count);
+		return false;
+	}
+	std::sort(actual.begin(), actual.end());
+	std::vector<gid_t> sortedExpected = expected;
+	std::sort(sortedExpected.begin(), sortedExpected.end());
+	if (actual != sortedExpected) {
+		LOG_E("Supplementary groups do not match the requested set");
+		return false;
+	}
+	return true;
+}
+
+bool clearSupplementaryGroups(nsj_t* nsj) {
+	if (!nsj->njc.clone_newuser()) {
+		return true;
+	}
+	if (supplementaryGroupsMatch({})) {
+		return true;
+	}
+	/*
+	 * With an unprivileged self-written gid_map, the parent must write
+	 * "deny" to /proc/<pid>/setgroups before gid_map. The kernel then
+	 * makes setgroups(2) unavailable, so inherited launcher groups
+	 * cannot be removed later. Fail closed instead of leaking them.
+	 * Root and newgidmap mappings do not need "deny"; initNsFromChild()
+	 * clears and verifies the groups after the mapping is installed.
+	 */
+	if (!shouldDenySetGroups(nsj)) {
+		return true;
+	}
+	if (setgroups(0, nullptr) == -1) {
+		PLOG_E("setgroups(0, nullptr)");
+		return false;
+	}
+	return supplementaryGroupsMatch({});
 }
 
 static bool setGroupsDeny(nsj_t* nsj, pid_t pid) {
@@ -266,7 +313,14 @@ bool initNsFromChild(nsj_t* nsj) {
 	if (!nsj->njc.clone_newuser() && nsj->orig_euid != 0 &&
 	    nsj->uids[0].inside_id == getuid() && nsj->gids[0].inside_id == getgid() &&
 	    nsj->gids.size() == 1) {
-		return true;
+		if (supplementaryGroupsMatch({})) {
+			return true;
+		}
+		if (setgroups(0, nullptr) == -1) {
+			PLOG_E("setgroups(0, nullptr)");
+			return false;
+		}
+		return supplementaryGroupsMatch({});
 	}
 
 	/*
@@ -312,6 +366,9 @@ bool initNsFromChild(nsj_t* nsj) {
 		errno = setgroupsErrno;
 		PLOG_D("setgroups(%zu, %s) failed (expected in unprivileged user namespace)",
 		    groups.size(), groupsString.c_str());
+	}
+	if (!supplementaryGroupsMatch(groups)) {
+		return false;
 	}
 
 	if (!setResUid(nsj->uids[0].inside_id)) {
