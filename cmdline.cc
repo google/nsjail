@@ -1207,6 +1207,25 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		return nullptr;
 	}
 
+	if (nsj->njc.has_user_net()) {
+		const auto& user_net = nsj->njc.user_net();
+		const bool pasta_backend =
+		    user_net.backend() == nsjail::NsJailConfig_UserNet_Backend_PASTA;
+		if (pasta_backend && !user_net.has_pasta()) {
+			LOG_E("PASTA user_net backend requires a 'pasta' configuration block");
+			return nullptr;
+		}
+		if (!pasta_backend && user_net.has_pasta()) {
+			LOG_E("user_net pasta configuration requires the PASTA backend");
+			return nullptr;
+		}
+		if (pasta_backend && !user_net.pasta().ip4_enabled() &&
+		    !user_net.pasta().ip6_enabled()) {
+			LOG_E("PASTA user_net requires IPv4 or IPv6 to be enabled");
+			return nullptr;
+		}
+	}
+
 	if (nsj->njc.daemon() && !logs::logSet()) {
 		logs::logFile(_LOG_DEFAULT_FILE, STDERR_FILENO);
 	}
