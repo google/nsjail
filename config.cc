@@ -99,7 +99,42 @@ bool parseLogLevel(const std::string& str, enum logs::llevel_t* ll) {
 }
 
 static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
-	nsj->njc.CopyFrom(njc);
+	/*
+	 * Merge the config file into the options accumulated so far instead of
+	 * replacing them. Command-line options given before -C (e.g. a seccomp
+	 * policy, rlimits or a time limit) must not be silently discarded just
+	 * because the config file does not mention them: singular fields set in
+	 * the file override earlier values, fields absent from the file keep
+	 * their earlier value, and repeated fields accumulate. Options given
+	 * after -C still override the file, preserving argument order.
+	 */
+	const int envar_base = nsj->njc.envar_size();
+	/*
+	 * Each rlimit value/type pair is one setting split over two fields.
+	 * If the config file mentions either half, replace the pair as a unit
+	 * so a type from the command line cannot silently override a value
+	 * written in the file (or vice versa).
+	 */
+#define CLEAR_RLIMIT_PAIR(name)                          \
+	do {                                             \
+		if (njc.has_rlimit_##name() ||           \
+		    njc.has_rlimit_##name##_type()) {    \
+			nsj->njc.clear_rlimit_##name();  \
+			nsj->njc.clear_rlimit_##name##_type(); \
+		}                                        \
+	} while (0)
+	CLEAR_RLIMIT_PAIR(as);
+	CLEAR_RLIMIT_PAIR(core);
+	CLEAR_RLIMIT_PAIR(cpu);
+	CLEAR_RLIMIT_PAIR(fsize);
+	CLEAR_RLIMIT_PAIR(nofile);
+	CLEAR_RLIMIT_PAIR(nproc);
+	CLEAR_RLIMIT_PAIR(stack);
+	CLEAR_RLIMIT_PAIR(memlock);
+	CLEAR_RLIMIT_PAIR(rtprio);
+	CLEAR_RLIMIT_PAIR(msgqueue);
+#undef CLEAR_RLIMIT_PAIR
+	nsj->njc.MergeFrom(njc);
 	/*
 	 * We need to copy the values from the protobuf message to the internal
 	 * struct, because we need to perform some transformations on them.
@@ -130,8 +165,27 @@ static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
 		}
 	}
 
-	for (ssize_t i = 0; i < njc.envar_size(); i++) {
-		cmdline::addEnv(nsj, njc.envar(i));
+	/*
+	 * The config file's envars were appended by MergeFrom above. Expand
+	 * bare names (no '=') in place from the current environment, matching
+	 * cmdline::addEnv, instead of appending a second copy.
+	 */
+	for (int i = envar_base; i < nsj->njc.envar_size();) {
+		const std::string env = nsj->njc.envar(i);
+		if (env.find('=') != std::string::npos) {
+			i++;
+			continue;
+		}
+		char* e = getenv(env.c_str());
+		if (!e) {
+			LOG_W("Requested to use the %s envar, but it's not set. It'll be "
+			      "ignored",
+			    QC(env));
+			nsj->njc.mutable_envar()->DeleteSubrange(i, 1);
+			continue;
+		}
+		nsj->njc.set_envar(i, std::string(env).append("=").append(e));
+		i++;
 	}
 	for (ssize_t i = 0; i < njc.pass_fd_size(); i++) {
 		nsj->openfds.push_back(njc.pass_fd(i));
@@ -150,11 +204,21 @@ static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
 		}
 	}
 
-	if (!njc.mount_proc()) {
+	/*
+	 * Only an explicit mount_proc in the config file changes procfs
+	 * handling; when the file is silent, an earlier --proc_path /
+	 * --disable_proc on the command line stands.
+	 */
+	if (njc.has_mount_proc()) {
+		if (!njc.mount_proc()) {
+			nsj->proc_path.clear();
+		} else if (nsj->proc_path.empty()) {
+			nsj->proc_path = "/proc";
+		}
+		nsj->proc_path_set = true;
+	} else if (!nsj->proc_path_set) {
+		/* Nobody asked for procfs: keep the historical default of none */
 		nsj->proc_path.clear();
-	}
-	if (njc.has_seccomp_policy_file()) {
-		nsj->njc.set_seccomp_policy_file(njc.seccomp_policy_file());
 	}
 
 	if (njc.has_exec_bin()) {
@@ -211,6 +275,13 @@ bool parseFile(nsj_t* nsj, const char* file) {
 	/* Use static so we can get c_str() pointers, and copy them into the nsjconf struct */
 	static nsjail::NsJailConfig json_nsc;
 	static nsjail::NsJailConfig text_nsc;
+	/*
+	 * Both parsers merge into their message, so clear leftovers from a
+	 * previous -C file; otherwise repeated fields would be merged into
+	 * the accumulated config a second time.
+	 */
+	json_nsc.Clear();
+	text_nsc.Clear();
 
 #if NSJAIL_HAS_PROTOBUF_LOG_HANDLER
 	google::protobuf::SetLogHandler(logHandler);

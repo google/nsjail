@@ -618,6 +618,7 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	nsj->is_root_rw = false;
 	nsj->is_proc_rw = false;
 	nsj->proc_path = "/proc";
+	nsj->proc_path_set = false;
 	nsj->orig_uid = getuid();
 	nsj->orig_euid = geteuid();
 	nsj->seccomp_fprog.filter = NULL;
@@ -885,10 +886,12 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		case 0x0603:
 			nsj->njc.set_mount_proc(false);
 			nsj->proc_path.clear();
+			nsj->proc_path_set = true;
 			break;
 		case 0x0605:
 			nsj->njc.set_mount_proc(true);
 			nsj->proc_path = optarg;
+			nsj->proc_path_set = true;
 
 			break;
 		case 0x0606:

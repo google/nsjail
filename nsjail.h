@@ -104,6 +104,8 @@ struct nsj_t {
 	int exit_status;
 	std::string chroot;
 	std::string proc_path;
+	/* True once procfs handling was set explicitly (CLI or config file) */
+	bool proc_path_set;
 	bool is_root_rw;
 	bool mnt_newapi;
 	bool is_proc_rw;
