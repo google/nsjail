@@ -31,6 +31,7 @@
 namespace user {
 
 bool initNsFromParent(nsj_t* nsj, pid_t pid);
+bool clearSupplementaryGroups(nsj_t* nsj);
 bool initNs(nsj_t* nsj);
 bool parseId(nsj_t* nsj, const std::string& i_id, const std::string& o_id, size_t cnt, bool is_gid,
     bool is_newidmap);
