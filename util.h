@@ -60,6 +60,9 @@ int recvFd(int sock);
 
 bool writeBufToFile(
     const char* filename, const void* buf, size_t len, int open_flags, bool log_errors = true);
+/* Move an internal supervisor fd above stderr so a closed stdio slot cannot
+ * cause it to be passed through as fd 0/1/2. */
+bool ensureFdAboveStdio(int* fd);
 bool createDirRecursively(const char* dir);
 /* Reject ".", ".." and embedded NUL in mount destinations so they cannot
  * escape the jail staging root via path traversal. */

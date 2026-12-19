@@ -182,6 +182,27 @@ int recvFd(int sock) {
 	return -1;
 }
 
+bool ensureFdAboveStdio(int* fd) {
+	if (fd == nullptr) {
+		return false;
+	}
+	if (*fd < 0 || *fd > STDERR_FILENO) {
+		return true;
+	}
+
+	const int old_fd = *fd;
+	const int new_fd =
+	    TEMP_FAILURE_RETRY(fcntl(old_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
+	if (new_fd == -1) {
+		PLOG_E("fcntl(fd=%d, F_DUPFD_CLOEXEC, %d)", old_fd, STDERR_FILENO + 1);
+		return false;
+	}
+	close(old_fd);
+	*fd = new_fd;
+	LOG_D("Moved internal fd=%d above stderr to fd=%d", old_fd, new_fd);
+	return true;
+}
+
 bool readFromFileToStr(const char* fname, std::string* str) {
 	int fd = TEMP_FAILURE_RETRY(open(fname, O_RDONLY | O_CLOEXEC));
 	if (fd == -1) {
