@@ -429,15 +429,19 @@ static bool parseMappingCount(const char* option, const std::string& arg, size_t
 	return parseUnsignedOption(option, arg.c_str(), count);
 }
 
-static bool setupArgv(nsj_t* nsj, int argc, char** argv, int optind) {
+static bool setupArgv(nsj_t* nsj, int argc, char** argv, int optind, bool cli_exec_file) {
 	/*
 	 * If user provided cmdline via nsjail [opts] -- [cmdline], then override
-	 * the one from the config file
+	 * the one from the config file. An explicit --exec_file/-x on the command
+	 * line still takes precedence over the positional argv[0].
 	 */
 	if (optind < argc) {
 		nsj->argv.clear();
 		for (int i = optind; i < argc; i++) {
 			nsj->argv.push_back(argv[i]);
+		}
+		if (!cli_exec_file) {
+			nsj->njc.mutable_exec_bin()->set_path(nsj->argv[0]);
 		}
 	}
 	if (!nsj->njc.exec_bin().has_path() && !nsj->argv.empty()) {
@@ -639,6 +643,7 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	memcpy(&opts[options_length - 1].name, &terminator, sizeof(terminator));
 
 	int opt_index = 0;
+	bool cli_exec_file = false;
 	for (;;) {
 		int c = getopt_long(argc, argv,
 		    "x:H:D:C:c:p:i:u:g:l:L:t:M:NdvqQeh?E:R:B:T:m:s:P:I:U:G:", opts, &opt_index);
@@ -648,6 +653,7 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		switch (c) {
 		case 'x':
 			nsj->njc.mutable_exec_bin()->set_path(optarg);
+			cli_exec_file = true;
 			break;
 		case 'H':
 			nsj->njc.set_hostname(optarg);
@@ -1213,7 +1219,7 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	if (!setupMounts(nsj.get())) {
 		return nullptr;
 	}
-	if (!setupArgv(nsj.get(), argc, argv, optind)) {
+	if (!setupArgv(nsj.get(), argc, argv, optind, cli_exec_file)) {
 		return nullptr;
 	}
 	setupUsers(nsj.get());
