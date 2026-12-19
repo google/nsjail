@@ -365,7 +365,8 @@ static gid_t parseGid(const std::string& id) {
 bool parseId(nsj_t* nsj, const std::string& i_id, const std::string& o_id, size_t cnt, bool is_gid,
     bool is_newidmap) {
 	if (cnt < 1) {
-		cnt = 1;
+		LOG_W("Mapping count must be at least 1");
+		return false;
 	}
 
 	uid_t inside_id;
