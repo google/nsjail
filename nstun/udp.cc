@@ -679,7 +679,18 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 		size_t data_len = msgs[i].msg_len;
 		struct sockaddr_storage* client_ss = &client_addrs[i];
 
+		if (msgs[i].msg_hdr.msg_namelen < sizeof(sa_family_t)) {
+			LOG_W("Inbound UDP datagram has an invalid peer address length");
+			continue;
+		}
+
 		if (rule.is_ipv6) {
+			if (client_ss->ss_family != AF_INET6 ||
+			    msgs[i].msg_hdr.msg_namelen < sizeof(struct sockaddr_in6)) {
+				LOG_W("Unexpected peer address family (%u) on IPv6 UDP listener",
+				    client_ss->ss_family);
+				continue;
+			}
 			struct sockaddr_in6* client6 =
 			    reinterpret_cast<struct sockaddr_in6*>(client_ss);
 			struct sockaddr_in6 server6 = INIT_SOCKADDR_IN6(AF_INET6);
@@ -713,16 +724,30 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				continue;
 			}
 
+			const in6_addr redirect_addr = ip6_from_bytes(rule.redirect_ip6);
+			const bool has_redirect_ip6 = !IN6_IS_ADDR_UNSPECIFIED(&redirect_addr);
+			const in6_addr target_guest_addr =
+			    ip6_from_bytes(has_redirect_ip6 ? rule.redirect_ip6 : ctx->guest_ip6);
+			if (IN6_IS_ADDR_UNSPECIFIED(&target_guest_addr)) {
+				LOG_W("Dropping inbound UDP6 datagram: guest IPv6 address is "
+				      "unconfigured");
+				continue;
+			}
+
 			/* Loopback→gateway rewrite for IPv6: prevent martian drops in guest */
 			uint8_t client_ip6[IPV6_ADDR_LEN];
 			memcpy(client_ip6, &client6->sin6_addr, sizeof(client_ip6));
 			if (IN6_IS_ADDR_LOOPBACK(&client6->sin6_addr)) {
+				const in6_addr gw_addr = ip6_from_bytes(ctx->host_ip6);
+				if (IN6_IS_ADDR_UNSPECIFIED(&gw_addr)) {
+					LOG_W("Dropping inbound loopback UDP6 datagram: host IPv6 "
+					      "gateway is unconfigured");
+					continue;
+				}
 				memcpy(client_ip6, ctx->host_ip6, sizeof(client_ip6));
 			}
 
 			FlowKey6 key6 = {};
-			const in6_addr redirect_addr = ip6_from_bytes(rule.redirect_ip6);
-			bool has_redirect_ip6 = !IN6_IS_ADDR_UNSPECIFIED(&redirect_addr);
 			if (has_redirect_ip6) {
 				memcpy(key6.saddr6, rule.redirect_ip6, sizeof(key6.saddr6));
 			} else {
@@ -760,6 +785,12 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			udp_send_packet6(ctx, key6.daddr6, key6.saddr6, key6.dport, key6.sport,
 			    data_ptr, data_len);
 		} else {
+			if (client_ss->ss_family != AF_INET ||
+			    msgs[i].msg_hdr.msg_namelen < sizeof(struct sockaddr_in)) {
+				LOG_W("Unexpected peer address family (%u) on IPv4 UDP listener",
+				    client_ss->ss_family);
+				continue;
+			}
 			struct sockaddr_in* client4 =
 			    reinterpret_cast<struct sockaddr_in*>(client_ss);
 			struct sockaddr_in server_addr = INIT_SOCKADDR_IN(AF_INET);
@@ -794,13 +825,26 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				continue;
 			}
 
+			const uint32_t target_guest_ip4 =
+			    rule.redirect_ip4 ? rule.redirect_ip4 : ctx->guest_ip4;
+			if (target_guest_ip4 == htonl(INADDR_ANY)) {
+				LOG_W("Dropping inbound UDP datagram: guest IPv4 address is "
+				      "unconfigured");
+				continue;
+			}
+
 			uint32_t client_ip = client4->sin_addr.s_addr;
 			if (client_ip == htonl(INADDR_LOOPBACK)) {
+				if (ctx->host_ip4 == htonl(INADDR_ANY)) {
+					LOG_W("Dropping inbound loopback UDP datagram: host IPv4 "
+					      "gateway is unconfigured");
+					continue;
+				}
 				client_ip = ctx->host_ip4; /* Prevent martian drops in guest */
 			}
 
 			FlowKey4 key4 = {
-			    .saddr4 = rule.redirect_ip4 ? rule.redirect_ip4 : ctx->guest_ip4,
+			    .saddr4 = target_guest_ip4,
 			    .daddr4 = client_ip,
 			    .sport = rule.redirect_port ? htons(rule.redirect_port)
 							: server_addr.sin_port,
