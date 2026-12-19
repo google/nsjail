@@ -678,6 +678,7 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 			if (mp != dst_path && mp.compare(0, prefix.size(), prefix) == 0 &&
 			    !remountOne(mp, mpt)) {
 				/* Best-effort; remountOne logs any submount it cannot re-flag */
+				return false;
 			}
 		}
 		if (ferror(f)) {
