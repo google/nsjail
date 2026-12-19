@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 typedef long (*syscall_fn)(long, ...);
-typedef int (*mount_fn)(const char*, const char*, const cha®*, unsigned long, const void*);
+typedef int (*mount_fn)(const char*, const char*, const char*, unsigned long, const void*);
 static syscall_fn real_syscall;
 static mount_fn real_mount;
 
