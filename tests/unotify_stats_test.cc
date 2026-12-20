@@ -54,6 +54,11 @@ int main() {
 	unotify::Stat report;
 	if (!google::protobuf::TextFormat::ParseFromString(text, &report)) return 2;
 
+	/* printStats() repeats every kept record (re-keyed aggregation, protobuf copy, and text
+	 * escaping), so the serialized report is bounded separately from the retained records.
+	 * Without that bound this string holds every retained 1 MiB argument. */
+	if (text.size() > 8 * 1024 * 1024) return 7;
+
 	int small = 0, large = 0;
 	uint64_t first_count = 0;
 	for (const auto& path : report.fs_access()) {

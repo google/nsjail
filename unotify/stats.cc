@@ -25,6 +25,13 @@ static std::map<SyscallRecord, size_t> stats;
  * come from the sandboxee. The supervisor is not covered by the jail's rlimits or cgroup, so
  * bound the memory they take. Records that are already kept continue to be counted. */
 static constexpr size_t kMaxStatsBytes = 64 * 1024 * 1024;
+
+/* The report built in printStats() repeats every kept record: it is re-keyed into the
+ * aggregation maps, copied into the protobuf messages and serialized as text, which escapes
+ * non-printable bytes with up to four characters each. All of that comes from the sandboxee
+ * as well, so charge it against a budget of its own; otherwise the retained-record budget
+ * above can still turn into a much larger peak while the report is assembled. */
+static constexpr size_t kMaxReportBytes = 8 * 1024 * 1024;
 static size_t stats_bytes = 0;
 static uint64_t stats_omitted = 0;
 
@@ -164,11 +171,21 @@ void printStats(nsj_t* nsj) {
 	std::map<PathInfoRecord, FsStats> fs_stats;
 	std::map<NetInfoRecord, NetStats> net_stats;
 	uint64_t omitted = 0;
+	uint64_t report_omitted = 0;
 
 	{
 		std::lock_guard<std::mutex> lock(stats_mu);
 		omitted = stats_omitted;
+		size_t report_bytes = 0;
 		for (const auto& [rec, count] : stats) {
+			/* Upper bound of what this record adds to the serialized report. */
+			size_t report_cost = 4 * recordSize(rec) + 128;
+			if (report_cost > kMaxReportBytes - report_bytes) {
+				report_omitted += count;
+				continue;
+			}
+			report_bytes += report_cost;
+
 			SyscallKey sys_key{rec.name, rec.args};
 
 			if (rec.res.has_path1) {
@@ -202,6 +219,13 @@ void printStats(nsj_t* nsj) {
 				net_stats[net_rec].syscalls[sys_key] += count;
 			}
 		}
+		omitted += report_omitted;
+	}
+
+	if (report_omitted > 0) {
+		LOG_W("unotify report is limited to %zu bytes, %llu syscall entries that no "
+			   "longer fit were omitted",
+			kMaxReportBytes, (unsigned long long)report_omitted);
 	}
 
 	Stat report_pb;
