@@ -203,5 +203,45 @@ int main() {
 	CHECK(!nstun::socks5_udp_unwrap_for_flow(socks, valid_v6, &out));
 	CHECK(!nstun::socks5_udp_unwrap_for_flow(socks6, domain_pkt, &out));
 
+	/* SOCKS5 UDP ASSOCIATE relay address resolution and SSRF checks */
+	uint32_t out_ip = 0;
+	uint16_t out_port = 0;
+	const uint32_t remote_proxy = parse_ip4("198.51.100.9");
+	const uint32_t local_proxy = parse_ip4("127.0.0.1");
+
+	/* RFC 1928 wildcard 0.0.0.0 resolves to the configured proxy IP */
+	nstun::Socks5Reply wildcard = {nstun::SOCKS5_ATYP_IPV4, htonl(INADDR_ANY), htons(5000)};
+	CHECK(nstun::resolve_socks5_udp_relay(remote_proxy, wildcard, &out_ip, &out_port));
+	CHECK(out_ip == remote_proxy && out_port == htons(5000));
+
+	/* Wildcard with unset proxy IP fails closed */
+	CHECK(!nstun::resolve_socks5_udp_relay(htonl(INADDR_ANY), wildcard, &out_ip, &out_port));
+
+	/* Port 0 and non-IPv4 relay types fail closed */
+	nstun::Socks5Reply zero_port = {nstun::SOCKS5_ATYP_IPV4, remote_proxy, 0};
+	CHECK(!nstun::resolve_socks5_udp_relay(remote_proxy, zero_port, &out_ip, &out_port));
+	nstun::Socks5Reply v6_reply = {nstun::SOCKS5_ATYP_IPV6, remote_proxy, htons(5000)};
+	CHECK(!nstun::resolve_socks5_udp_relay(remote_proxy, v6_reply, &out_ip, &out_port));
+	nstun::Socks5Reply domain_reply = {nstun::SOCKS5_ATYP_DOMAIN, remote_proxy, htons(5000)};
+	CHECK(!nstun::resolve_socks5_udp_relay(remote_proxy, domain_reply, &out_ip, &out_port));
+
+	/* Remote proxy cannot redirect UDP relay to loopback, link-local, multicast, or broadcast */
+	for (const char* forbidden : {"127.0.0.1", "169.254.169.254", "224.0.0.1", "255.255.255.255"}) {
+		nstun::Socks5Reply bad = {
+		    nstun::SOCKS5_ATYP_IPV4, parse_ip4(forbidden), htons(5000)};
+		CHECK(!nstun::resolve_socks5_udp_relay(remote_proxy, bad, &out_ip, &out_port));
+	}
+
+	/* Remote proxy handing off to another public IP is allowed */
+	nstun::Socks5Reply public_relay = {
+	    nstun::SOCKS5_ATYP_IPV4, parse_ip4("203.0.113.50"), htons(5001)};
+	CHECK(nstun::resolve_socks5_udp_relay(remote_proxy, public_relay, &out_ip, &out_port));
+	CHECK(out_ip == parse_ip4("203.0.113.50") && out_port == htons(5001));
+
+	/* Operator-configured loopback proxy returning its own loopback address is allowed */
+	nstun::Socks5Reply self_loopback = {nstun::SOCKS5_ATYP_IPV4, local_proxy, htons(5002)};
+	CHECK(nstun::resolve_socks5_udp_relay(local_proxy, self_loopback, &out_ip, &out_port));
+	CHECK(out_ip == local_proxy && out_port == htons(5002));
+
 	return 0;
 }

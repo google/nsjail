@@ -244,6 +244,14 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		LOG_E("Invalid redirect_port: %u", r.redirect_port());
 		return RuleParseStatus::ABORT;
 	}
+	if (nr->action == NSTUN_ACTION_ENCAP_SOCKS5 || nr->action == NSTUN_ACTION_ENCAP_CONNECT) {
+		if (!r.has_redirect_ip() || r.redirect_ip().empty() || !r.has_redirect_port() ||
+		    r.redirect_port() == 0) {
+			LOG_E("Proxy encapsulation rules require non-empty redirect_ip and non-zero "
+			      "redirect_port");
+			return RuleParseStatus::ABORT;
+		}
+	}
 
 	return RuleParseStatus::OK;
 }

@@ -228,11 +228,49 @@ static void test_rule_matches6() {
 	    matching_src.data(), loopback.data(), 1, 1));
 }
 
+static void test_proxy_encap_requires_endpoint() {
+	for (auto action : {nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_SOCKS5,
+		 nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT}) {
+		nstun_rule_t parsed = {};
+
+		/* Missing both redirect_ip and redirect_port -> ABORT */
+		nsjail::NsJailConfig_UserNet_NstunRule missing_both;
+		missing_both.set_action(action);
+		missing_both.set_proto(nsjail::NsJailConfig_UserNet_NstunRule_Protocol_TCP);
+		CHECK(parse_common(missing_both, &parsed) == nstun::RuleParseStatus::ABORT);
+
+		/* Missing redirect_port -> ABORT */
+		nsjail::NsJailConfig_UserNet_NstunRule missing_port;
+		missing_port.set_action(action);
+		missing_port.set_proto(nsjail::NsJailConfig_UserNet_NstunRule_Protocol_TCP);
+		missing_port.set_redirect_ip("127.0.0.1");
+		CHECK(parse_common(missing_port, &parsed) == nstun::RuleParseStatus::ABORT);
+
+		/* Zero redirect_port -> ABORT */
+		nsjail::NsJailConfig_UserNet_NstunRule zero_port = missing_port;
+		zero_port.set_redirect_port(0);
+		CHECK(parse_common(zero_port, &parsed) == nstun::RuleParseStatus::ABORT);
+
+		/* Missing redirect_ip -> ABORT */
+		nsjail::NsJailConfig_UserNet_NstunRule missing_ip;
+		missing_ip.set_action(action);
+		missing_ip.set_proto(nsjail::NsJailConfig_UserNet_NstunRule_Protocol_TCP);
+		missing_ip.set_redirect_port(1080);
+		CHECK(parse_common(missing_ip, &parsed) == nstun::RuleParseStatus::ABORT);
+
+		/* Both specified and non-zero -> OK */
+		nsjail::NsJailConfig_UserNet_NstunRule valid = missing_port;
+		valid.set_redirect_port(1080);
+		CHECK(parse_common(valid, &parsed) == nstun::RuleParseStatus::OK);
+	}
+}
+
 int main() {
 	test_ip4_cidr();
 	test_ip6_cidr();
 	test_ipv6_redirect_presence();
 	test_port_validation();
+	test_proxy_encap_requires_endpoint();
 	test_rule_matches4();
 	test_rule_matches6();
 	return 0;

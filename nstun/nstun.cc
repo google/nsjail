@@ -343,6 +343,13 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 			return cleanup_and_fail();
 		}
 		nr.redirect_port = r.has_redirect_port() ? r.redirect_port() : 0;
+		if ((nr.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+			nr.action == NSTUN_ACTION_ENCAP_CONNECT) &&
+		    (nr.redirect_ip4 == htonl(INADDR_ANY) || nr.redirect_port == 0)) {
+			LOG_E("Proxy encapsulation rule requires non-zero IPv4 redirect_ip and "
+			      "redirect_port");
+			return cleanup_and_fail();
+		}
 
 		ctx->rules.push_back(nr);
 
@@ -463,6 +470,13 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 			}
 		}
 		nr.redirect_port = r.has_redirect_port() ? r.redirect_port() : 0;
+		if ((nr.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+			nr.action == NSTUN_ACTION_ENCAP_CONNECT) &&
+		    (nr.redirect_ip4 == htonl(INADDR_ANY) || nr.redirect_port == 0)) {
+			LOG_E("Proxy encapsulation rule requires non-zero IPv4 redirect_ip and "
+			      "redirect_port");
+			return cleanup_and_fail();
+		}
 
 		ctx->rules.push_back(nr);
 
