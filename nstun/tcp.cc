@@ -1476,6 +1476,13 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			close(fd);
 			return;
 		}
+
+        if (policy.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+            policy.action == NSTUN_ACTION_ENCAP_CONNECT) {
+            LOG_W("Proxy encapsulation is not supported for inbound TCP6, dropping");
+            close(fd);
+            return;
+        }
 	} else {
 		const struct sockaddr_in* client4 =
 		    reinterpret_cast<const struct sockaddr_in*>(&client_ss);
@@ -1503,7 +1510,15 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			close(fd);
 			return;
 		}
+
+        if (policy.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+            policy.action == NSTUN_ACTION_ENCAP_CONNECT) {
+            LOG_W("Proxy encapsulation is not supported for inbound TCP, dropping");
+            close(fd);
+            return;
+        }
 	}
+
 
 	LOG_D("Accepted fd=%d", fd);
 
