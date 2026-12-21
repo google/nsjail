@@ -713,6 +713,12 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				continue;
 			}
 
+        if (policy.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+            policy.action == NSTUN_ACTION_ENCAP_CONNECT) {
+            LOG_W("Proxy encapsulation is not supported for inbound UDP6, dropping");
+            continue;
+        }
+
 			/* Loopback→gateway rewrite for IPv6: prevent martian drops in guest */
 			uint8_t client_ip6[IPV6_ADDR_LEN];
 			memcpy(client_ip6, &client6->sin6_addr, sizeof(client_ip6));
@@ -793,6 +799,12 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				LOG_W("Blocking inbound UDP datagram by HOST_TO_GUEST policy");
 				continue;
 			}
+
+        if (policy.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+            policy.action == NSTUN_ACTION_ENCAP_CONNECT) {
+            LOG_W("Proxy encapsulation is not supported for inbound UDP, dropping");
+            continue;
+        }
 
 			uint32_t client_ip = client4->sin_addr.s_addr;
 			if (client_ip == htonl(INADDR_LOOPBACK)) {

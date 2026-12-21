@@ -200,6 +200,13 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		return RuleParseStatus::ABORT;
 	}
 
+    if ((r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_SOCKS5 ||
+         r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT) &&
+        r.direction() == nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST) {
+        LOG_E("Proxy encapsulation is not supported for HOST_TO_GUEST");
+        return RuleParseStatus::ABORT;
+    }
+
 	if (r.direction() == nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST) {
 		nr->direction = NSTUN_DIR_HOST_TO_GUEST;
 	} else {
