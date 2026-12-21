@@ -224,20 +224,28 @@ static void handle_udp_tcp_connecting(Context* ctx, UdpFlow* flow, uint32_t even
 
 static void handle_udp_socks5_greeting(Context* ctx, UdpFlow* flow, uint32_t events) {
 	int fd = flow->tcp_fd;
-	socks5_auth_reply reply;
-	ssize_t n = recv(fd, &reply, sizeof(reply), MSG_PEEK | MSG_DONTWAIT);
-	if (n <= 0) {
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+	if (flow->proxy_rx_buffer.size() < sizeof(socks5_auth_reply)) {
+		socks5_auth_reply buf = {};
+		ssize_t n = recv(fd, &buf, sizeof(buf) - flow->proxy_rx_buffer.size(), MSG_DONTWAIT);
+		if (n == 0) {
+			udp_destroy_flow(ctx, flow);
+			return;
+		}
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+			udp_destroy_flow(ctx, flow);
+			return;
+		}
+		flow->proxy_rx_buffer.insert(flow->proxy_rx_buffer.end(),
+		    reinterpret_cast<const uint8_t*>(&buf),
+		    reinterpret_cast<const uint8_t*>(&buf) + n);
+	}
+	if (flow->proxy_rx_buffer.size() < sizeof(socks5_auth_reply)) return;
+	if (!nstun::parse_socks5_auth_reply(flow->proxy_rx_buffer)) {
 		udp_destroy_flow(ctx, flow);
 		return;
 	}
-	if (n < (ssize_t)sizeof(reply)) return;
-	recv(fd, &reply, sizeof(reply), MSG_DONTWAIT);
-	if (!nstun::parse_socks5_auth_reply(std::span<const uint8_t>(
-		reinterpret_cast<const uint8_t*>(&reply), sizeof(reply)))) {
-		udp_destroy_flow(ctx, flow);
-		return;
-	}
+	flow->proxy_rx_buffer.clear();
 	flow->state = UdpSocks5State::SOCKS5_ASSOCIATE;
 	if (nstun::send_socks5_udp_associate(fd) < 0) {
 		udp_destroy_flow(ctx, flow);
@@ -247,53 +255,67 @@ static void handle_udp_socks5_greeting(Context* ctx, UdpFlow* flow, uint32_t eve
 
 static void handle_udp_socks5_associate(Context* ctx, UdpFlow* flow, uint32_t events) {
 	int fd = flow->tcp_fd;
-	socks5_req req = {};
-	ssize_t n = recv(fd, &req, sizeof(req), MSG_PEEK | MSG_DONTWAIT);
-	if (n <= 0) {
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+	socks5_max_buf buf = {};
+	while (true) {
+		size_t current_len = flow->proxy_rx_buffer.size();
+		size_t expected_len = 4; /* Minimum to inspect VER, REP, RSV, ATYP */
+
+		if (current_len >= 4) {
+			const auto* req =
+			    reinterpret_cast<const socks5_req*>(flow->proxy_rx_buffer.data());
+			if (req->ver != SOCKS5_VERSION || req->cmd != SOCKS5_REP_SUCCESS) {
+				udp_destroy_flow(ctx, flow);
+				return;
+			}
+			if (req->atyp == SOCKS5_ATYP_IPV4) {
+				expected_len = sizeof(socks5_req); /* header+ip4+port */
+			} else if (req->atyp == SOCKS5_ATYP_IPV6) {
+				expected_len = sizeof(socks5_req6); /* header+ip6+port */
+			} else if (req->atyp == SOCKS5_ATYP_DOMAIN) {
+				if (current_len >= 5) {
+					const auto* dreq =
+					    reinterpret_cast<const socks5_req_domain*>(
+						flow->proxy_rx_buffer.data());
+					expected_len = 5 + static_cast<size_t>(dreq->domain_len) + 2;
+				} else {
+					expected_len = 5;
+				}
+			} else {
+				udp_destroy_flow(ctx, flow);
+				return;
+			}
+		}
+
+		if (current_len >= expected_len) {
+			break;
+		}
+
+		ssize_t n = recv(fd, buf.data, expected_len - current_len, MSG_DONTWAIT);
+		if (n == 0) {
+			udp_destroy_flow(ctx, flow);
+			return;
+		}
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+			udp_destroy_flow(ctx, flow);
+			return;
+		}
+		flow->proxy_rx_buffer.insert(
+		    flow->proxy_rx_buffer.end(), buf.data, buf.data + n);
+	}
+
+	nstun::Socks5Reply res = {};
+	if (!nstun::parse_socks5_connect_reply(flow->proxy_rx_buffer, &res)) {
 		udp_destroy_flow(ctx, flow);
 		return;
 	}
-	if (n < 4) return;
-	if (req.ver != SOCKS5_VERSION || req.cmd != SOCKS5_REP_SUCCESS) {
-		udp_destroy_flow(ctx, flow);
-		return;
-	}
+	flow->proxy_rx_buffer.clear();
+	flow->proxy_rx_buffer.shrink_to_fit();
 
-	size_t expected_len = 0;
-	if (req.atyp == SOCKS5_ATYP_IPV4) {
-		expected_len = sizeof(socks5_req); /* header+ip4+port */
-	} else if (req.atyp == SOCKS5_ATYP_IPV6) {
-		expected_len = sizeof(socks5_req6); /* header+ip6+port */
-	} else if (req.atyp == SOCKS5_ATYP_DOMAIN) {
-		socks5_max_buf buf;
-		n = recv(fd, &buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
-		if (n < 5) return;
-		socks5_req_domain* dreq = reinterpret_cast<socks5_req_domain*>(&buf);
-		expected_len = 5 + dreq->domain_len + 2;
-	} else {
-		udp_destroy_flow(ctx, flow);
-		return;
-	}
-
-	if ((size_t)n < expected_len) return;
-
-	socks5_max_buf buf;
-	recv(fd, &buf, expected_len, MSG_DONTWAIT);
-
-	nstun::Socks5Reply res;
-	if (!nstun::parse_socks5_connect_reply(
-		std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&buf), expected_len),
-		&res)) {
-		udp_destroy_flow(ctx, flow);
-		return;
-	}
-
-	if (res.atyp == SOCKS5_ATYP_IPV4) {
-		memcpy(&flow->bnd_ip, &res.bind_ip4, sizeof(flow->bnd_ip));
-		memcpy(&flow->bnd_port, &res.bind_port, sizeof(flow->bnd_port));
-	} else {
-		LOG_E("SOCKS5 UDP proxy returned unsupported address type");
+	if (!nstun::resolve_socks5_udp_relay(
+		flow->redirect_ip4, res, &flow->bnd_ip, &flow->bnd_port)) {
+		LOG_E("SOCKS5 UDP proxy returned invalid or disallowed relay address (atyp=%u)",
+		    res.atyp);
 		udp_destroy_flow(ctx, flow);
 		return;
 	}
@@ -320,6 +342,7 @@ static void handle_udp_socks5_associate(Context* ctx, UdpFlow* flow, uint32_t ev
 	flow->host_fd = udp_fd;
 	ctx->flows_by_fd[udp_fd] = flow;
 	flow->state = UdpSocks5State::ESTABLISHED;
+	flow->last_active = time(NULL);
 
 	for (const auto& pkt : flow->tx_queue) {
 		struct sockaddr_in dest_addr = INIT_SOCKADDR_IN(AF_INET);
@@ -355,14 +378,23 @@ static void handle_udp_socks5_associate(Context* ctx, UdpFlow* flow, uint32_t ev
 
 static void handle_udp_established(Context* ctx, UdpFlow* flow, uint32_t events) {
 	int fd = flow->tcp_fd;
-	/* Detect SOCKS5 TCP control channel death */
+	/* Detect SOCKS5 TCP control channel death; drain any unexpected bytes so
+	 * level-triggered EPOLLIN cannot spin. */
 	if (events & (EPOLLERR | EPOLLHUP | EPOLLIN)) {
-		uint8_t buf[1];
-		ssize_t n = recv(fd, buf, 1, MSG_PEEK | MSG_DONTWAIT);
-		if (n <= 0) {
-			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-			LOG_D("SOCKS5 TCP control channel died, destroying UDP flow");
-			udp_destroy_flow(ctx, flow);
+		uint8_t buf[256];
+		while (true) {
+			ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+			if (n == 0) {
+				LOG_D("SOCKS5 TCP control channel closed, destroying UDP flow");
+				udp_destroy_flow(ctx, flow);
+				return;
+			}
+			if (n < 0) {
+				if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+				LOG_D("SOCKS5 TCP control channel error, destroying UDP flow");
+				udp_destroy_flow(ctx, flow);
+				return;
+			}
 		}
 	}
 }
@@ -375,7 +407,11 @@ static const UdpStateHandlers kUdpStateTable[] = {
 };
 
 static void handle_host_udp_control(Context* ctx, UdpFlow* flow, uint32_t events) {
-	flow->last_active = time(NULL);
+	/* Only refresh last_active once established so stalled SOCKS5 handshakes
+	 * still expire via UDP_TIMEOUT_CONNECTING. */
+	if (flow->state == UdpSocks5State::ESTABLISHED) {
+		flow->last_active = time(NULL);
+	}
 
 	size_t state_idx = static_cast<size_t>(flow->state);
 	if (state_idx >= sizeof(kUdpStateTable) / sizeof(kUdpStateTable[0])) {
@@ -462,22 +498,35 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		flow->redirect_port = rule.redirect_port;
 
 		if (flow->use_socks5) {
+			if (rule.redirect_ip4 == htonl(INADDR_ANY) || rule.redirect_port == 0) {
+				LOG_E("Dropping IPv4 UDP SOCKS5 flow: missing proxy endpoint");
+				return;
+			}
 			int tcp_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 			if (tcp_fd == -1) return;
 
 			bool fd_success = false;
+			bool epoll_added = false;
 			defer {
-				if (!fd_success) close(tcp_fd);
+				if (!fd_success) {
+					if (epoll_added) epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, tcp_fd, nullptr);
+					close(tcp_fd);
+				}
 			};
 
 			struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP,
 			    .data = {.fd = tcp_fd}};
 			if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, tcp_fd, &ev) == -1) return;
+			epoll_added = true;
 
 			struct sockaddr_in dest_addr = INIT_SOCKADDR_IN(AF_INET);
 			dest_addr.sin_addr.s_addr = rule.redirect_ip4;
 			dest_addr.sin_port = htons(rule.redirect_port);
-			connect(tcp_fd, (struct sockaddr*)&dest_addr, sizeof(dest_addr));
+			if (connect(tcp_fd, (struct sockaddr*)&dest_addr, sizeof(dest_addr)) == -1 &&
+			    errno != EINPROGRESS) {
+				PLOG_D("connect() to SOCKS5 proxy for IPv4 UDP failed");
+				return;
+			}
 			fd_success = true;
 
 			flow->tcp_fd = tcp_fd;
@@ -963,22 +1012,35 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		flow->redirect_port = rule.redirect_port;
 
 		if (flow->use_socks5) {
+			if (rule.redirect_ip4 == htonl(INADDR_ANY) || rule.redirect_port == 0) {
+				LOG_E("Dropping IPv6 UDP SOCKS5 flow: missing proxy endpoint");
+				return;
+			}
 			int tcp_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 			if (tcp_fd == -1) return;
 
 			bool fd_success = false;
+			bool epoll_added = false;
 			defer {
-				if (!fd_success) close(tcp_fd);
+				if (!fd_success) {
+					if (epoll_added) epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, tcp_fd, nullptr);
+					close(tcp_fd);
+				}
 			};
 
 			struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP,
 			    .data = {.fd = tcp_fd}};
 			if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, tcp_fd, &ev) == -1) return;
+			epoll_added = true;
 
 			struct sockaddr_in dest_addr = INIT_SOCKADDR_IN(AF_INET);
 			dest_addr.sin_addr.s_addr = rule.redirect_ip4;
 			dest_addr.sin_port = htons(rule.redirect_port);
-			connect(tcp_fd, (struct sockaddr*)&dest_addr, sizeof(dest_addr));
+			if (connect(tcp_fd, (struct sockaddr*)&dest_addr, sizeof(dest_addr)) == -1 &&
+			    errno != EINPROGRESS) {
+				PLOG_D("connect() to SOCKS5 proxy for IPv6 UDP failed");
+				return;
+			}
 			fd_success = true;
 
 			flow->tcp_fd = tcp_fd;

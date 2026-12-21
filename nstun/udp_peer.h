@@ -87,6 +87,38 @@ inline bool socks5_udp_unwrap_for_flow(
 	return true;
 }
 
+/*
+ * Resolve and validate the UDP relay endpoint returned by a SOCKS5
+ * UDP ASSOCIATE reply.
+ *
+ * Per RFC 1928 §6/§7, a proxy may return BND.ADDR = 0.0.0.0 to indicate
+ * the client should send UDP datagrams to the proxy's own IPv4 address.
+ * Any other BND.ADDR that differs from proxy_ip4 is subject to the same
+ * SSRF restrictions as guest traffic (no loopback, link-local, multicast,
+ * or broadcast redirection) and BND.PORT must be non-zero.
+ */
+inline bool resolve_socks5_udp_relay(
+    uint32_t proxy_ip4, const Socks5Reply& reply, uint32_t* out_ip4, uint16_t* out_port) {
+	if (!out_ip4 || !out_port) return false;
+	if (reply.atyp != SOCKS5_ATYP_IPV4) return false;
+	if (reply.bind_port == 0) return false;
+
+	uint32_t relay_ip = reply.bind_ip4;
+	if (relay_ip == htonl(INADDR_ANY)) {
+		if (proxy_ip4 == htonl(INADDR_ANY)) return false;
+		relay_ip = proxy_ip4;
+	} else if (relay_ip != proxy_ip4) {
+		if (IN_LOOPBACK(ntohl(relay_ip)) || ip4_is_link_local(relay_ip) ||
+		    ip4_is_multicast(relay_ip) || relay_ip == htonl(INADDR_BROADCAST)) {
+			return false;
+		}
+	}
+
+	*out_ip4 = relay_ip;
+	*out_port = reply.bind_port;
+	return true;
+}
+
 } /* namespace nstun */
 
 #endif /* NSTUN_UDP_PEER_H_ */

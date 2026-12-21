@@ -114,6 +114,7 @@ struct UdpFlow : public Flow {
 
 	bool host_fd_is_listener = false;
 	std::deque<std::vector<uint8_t>> tx_queue;
+	std::vector<uint8_t> proxy_rx_buffer;
 
 	~UdpFlow() override {
 		if (host_fd != -1 && !host_fd_is_listener) ::close(host_fd);

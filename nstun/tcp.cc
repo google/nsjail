@@ -1168,6 +1168,18 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 			LOG_D("Redirecting TCP flow guest %u to host %s:%u via policy (fd=%d)",
 			    guest_port, ip4_to_string(dest_addr.sin_addr.s_addr).c_str(),
 			    ntohs(dest_addr.sin_port), fd);
+		} else if (rule.action == NSTUN_ACTION_ENCAP_SOCKS5 ||
+			   rule.action == NSTUN_ACTION_ENCAP_CONNECT) {
+			if (rule.redirect_ip4 == htonl(INADDR_ANY) || rule.redirect_port == 0) {
+				LOG_E("Dropping IPv4 TCP proxy flow: missing proxy endpoint");
+				close(fd);
+				return;
+			}
+			dest_addr.sin_addr.s_addr = rule.redirect_ip4;
+			dest_addr.sin_port = htons(rule.redirect_port);
+			LOG_D("Redirecting TCP flow guest %u to proxy %s:%u via policy (fd=%d)",
+			    guest_port, ip4_to_string(rule.redirect_ip4).c_str(),
+			    rule.redirect_port, fd);
 		} else if (rule.redirect_ip4 && rule.redirect_port) {
 			dest_addr.sin_addr.s_addr = rule.redirect_ip4;
 			dest_addr.sin_port = htons(rule.redirect_port);
@@ -1727,6 +1739,11 @@ void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		ctx->flows_by_fd[fd] = flow;
 
 		if (use_proxy) {
+			if (rule.redirect_ip4 == htonl(INADDR_ANY) || rule.redirect_port == 0) {
+				LOG_E("Dropping IPv6 TCP proxy flow: missing proxy endpoint");
+				tcp_destroy_flow(ctx, flow);
+				return;
+			}
 			/* Proxy is always IPv4 */
 			struct sockaddr_in dest_addr = INIT_SOCKADDR_IN(AF_INET);
 			dest_addr.sin_addr.s_addr = rule.redirect_ip4;
