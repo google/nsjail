@@ -27,6 +27,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -74,7 +75,19 @@ static bool containInitUtsNs(nsj_t* nsj) {
 	return uts::initNs(nsj);
 }
 
-static bool containInitCgroupNs(void) {
+static bool containInitCgroupNs(nsj_t* nsj) {
+	if (!nsj->njc.clone_newcgroup()) {
+		return cgroup::initNs();
+	}
+	/*
+	 * Create the cgroup namespace only now, after the parent has moved this process into
+	 * its jail cgroup(s), so that the namespace is rooted at the jail's own cgroup rather
+	 * than at nsjail's cgroup.
+	 */
+	if (unshare(CLONE_NEWCGROUP) == -1) {
+		PLOG_E("unshare(CLONE_NEWCGROUP)");
+		return false;
+	}
 	return cgroup::initNs();
 }
 
@@ -482,7 +495,7 @@ bool containProc(nsj_t* nsj, int parent_fd, pid_t expected_parent) {
 	RETURN_ON_FAILURE(containInitMountNs(nsj));
 	RETURN_ON_FAILURE(containInitNetNs(nsj));
 	RETURN_ON_FAILURE(containInitUtsNs(nsj));
-	RETURN_ON_FAILURE(containInitCgroupNs());
+	RETURN_ON_FAILURE(containInitCgroupNs(nsj));
 	RETURN_ON_FAILURE(containDropPrivs(nsj));
 	;
 	/* */

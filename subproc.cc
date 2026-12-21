@@ -529,7 +529,14 @@ pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err) {
 	flags |= (nsj->njc.clone_newpid() ? CLONE_NEWPID : 0);
 	flags |= (nsj->njc.clone_newipc() ? CLONE_NEWIPC : 0);
 	flags |= (nsj->njc.clone_newuts() ? CLONE_NEWUTS : 0);
-	flags |= (nsj->njc.clone_newcgroup() ? CLONE_NEWCGROUP : 0);
+	/*
+	 * CLONE_NEWCGROUP is deliberately not requested here. The cgroup namespace root is the
+	 * caller's cgroup at the time the namespace is created, and the parent only moves the
+	 * child into its NSJAIL.<pid> cgroup(s) afterwards (initParent()/newProc()). Creating
+	 * the namespace at clone()/unshare() time would root it at nsjail's own cgroup, leaving
+	 * the jail outside its namespace root. contain::containProc() unshares it instead, once
+	 * the child has been placed in its cgroup(s).
+	 */
 	flags |= (nsj->njc.clone_newtime() ? CLONE_NEWTIME : 0);
 
 	if (nsj->njc.mode() == nsjail::Mode::EXECVE) {
