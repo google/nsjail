@@ -228,11 +228,43 @@ static void test_rule_matches6() {
 	    matching_src.data(), loopback.data(), 1, 1));
 }
 
+static void test_icmp_port_selectors() {
+	nstun_rule_t parsed = {};
+
+	nsjail::NsJailConfig_UserNet_NstunRule icmp;
+	icmp.set_action(nsjail::NsJailConfig_UserNet_NstunRule_Action_DROP);
+	icmp.set_proto(nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ICMP);
+	CHECK(parse_common(icmp, &parsed) == nstun::RuleParseStatus::OK);
+	CHECK(nstun::rule_matches4(parsed, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_ICMP,
+	    parse_ip4("192.0.2.1"), parse_ip4("192.0.2.2"), 0, 0));
+
+	/* Such a rule would never match any ICMP packet */
+	nsjail::NsJailConfig_UserNet_NstunRule rule = icmp;
+	rule.set_sport(8);
+	CHECK(parse_common(rule, &parsed) == nstun::RuleParseStatus::ABORT);
+	rule.set_sport_end(9);
+	CHECK(parse_common(rule, &parsed) == nstun::RuleParseStatus::ABORT);
+
+	rule = icmp;
+	rule.set_dport(8);
+	CHECK(parse_common(rule, &parsed) == nstun::RuleParseStatus::ABORT);
+	rule.set_dport_end(9);
+	CHECK(parse_common(rule, &parsed) == nstun::RuleParseStatus::ABORT);
+
+	/* Port selectors stay valid for the other protocols */
+	icmp.set_dport(8);
+	icmp.set_proto(nsjail::NsJailConfig_UserNet_NstunRule_Protocol_UDP);
+	CHECK(parse_common(icmp, &parsed) == nstun::RuleParseStatus::OK);
+	icmp.set_proto(nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ANY);
+	CHECK(parse_common(icmp, &parsed) == nstun::RuleParseStatus::OK);
+}
+
 int main() {
 	test_ip4_cidr();
 	test_ip6_cidr();
 	test_ipv6_redirect_presence();
 	test_port_validation();
+	test_icmp_port_selectors();
 	test_rule_matches4();
 	test_rule_matches6();
 	return 0;
