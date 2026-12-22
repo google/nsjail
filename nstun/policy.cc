@@ -200,6 +200,13 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		return RuleParseStatus::ABORT;
 	}
 
+	/* ICMP has no ports, so a rule with a port selector would never match */
+	if (r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ICMP &&
+	    (r.has_sport() || r.has_sport_end() || r.has_dport() || r.has_dport_end())) {
+		LOG_E("Port selectors are not supported for ICMP/ICMPv6");
+		return RuleParseStatus::ABORT;
+	}
+
 	if (r.direction() == nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST) {
 		nr->direction = NSTUN_DIR_HOST_TO_GUEST;
 	} else {

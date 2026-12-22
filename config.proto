@@ -405,7 +405,7 @@ message NsJailConfig {
 
 			/* Match source IP network in "x.x.x.x/yy" or "x.x.x.x" format */
 			optional string src_ip = 3;
-			/* Match source port range */
+			/* Match source port range. Port selectors cannot be used with ICMP */
 			optional uint32 sport = 4;
 			optional uint32 sport_end = 5;
 
