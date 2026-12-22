@@ -329,40 +329,30 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 	 * Mount the inode that prepareMountPoint() opened and validated, not the
 	 * path again: re-resolving mpt->src here would let a rename/symlink swap
 	 * between validation and mount substitute an unrelated host directory.
+	 * Fail closed when the source could not be anchored to a descriptor.
 	 */
-	if (mpt->src_fd >= 0) {
-		LOG_D("open_tree(fd=%d, '%s', flags=0x%x)", mpt->src_fd, mpt->src.c_str(),
-		    flags | AT_EMPTY_PATH);
-	} else {
-		LOG_D("open_tree('%s', flags=0x%x)", mpt->src.c_str(), flags);
+	if (mpt->src_fd < 0) {
+		LOG_E("Bind source '%s' was not anchored to an O_PATH descriptor; "
+		      "refusing to resolve it by pathname", QC(mpt->src));
+		return false;
 	}
-	int mnt_fd;
-	if (mpt->src_fd >= 0) {
-		mnt_fd = syscall(__NR_open_tree, mpt->src_fd, "", flags | AT_EMPTY_PATH);
-		if (mnt_fd < 0 && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
-			/*
-			 * Kernels older than the AT_EMPTY_PATH support in open_tree(2) can
-			 * still clone the same inode through the descriptor's magic link.
-			 */
-			std::string fdpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
-			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, fdpath.c_str(), flags);
-			if (mnt_fd >= 0) {
-				LOG_D("open_tree('%s', flags=0x%x)", fdpath.c_str(), flags);
-			}
+
+	LOG_D("open_tree(fd=%d, '%s', flags=0x%x)", mpt->src_fd, mpt->src.c_str(),
+	    flags | AT_EMPTY_PATH);
+	int mnt_fd = syscall(__NR_open_tree, mpt->src_fd, "", flags | AT_EMPTY_PATH);
+	if (mnt_fd < 0 && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
+		/*
+		 * Kernels older than the AT_EMPTY_PATH support in open_tree(2) can
+		 * still clone the same inode through the descriptor's magic link.
+		 */
+		std::string fdpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
+		mnt_fd = syscall(__NR_open_tree, AT_FDCWD, fdpath.c_str(), flags);
+		if (mnt_fd >= 0) {
+			LOG_D("open_tree('%s', flags=0x%x)", fdpath.c_str(), flags);
 		}
-		if (mnt_fd < 0) {
-			static bool warned = false;
-			if (!warned) {
-				warned = true;
-				LOG_W("open_tree(source fd) failed, falling back to the source path");
-			}
-			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
-		}
-	} else {
-		mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
 	}
 	if (mnt_fd < 0) {
-		PLOG_W("open_tree('%s')", mpt->src.c_str());
+		PLOG_W("open_tree(source fd) for '%s'", mpt->src.c_str());
 		return false;
 	}
 
