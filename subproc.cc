@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/keyctl.h>
 #include <linux/sched.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -212,6 +213,11 @@ static void newProc(
 		}
 	}
 	if (!contain::containProc(nsj, pipefd, expected_parent)) {
+		return;
+	}
+
+	if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0) == -1) {
+		PLOG_E("keyctl(KEYCTL_JOIN_SESSION_KEYRING)");
 		return;
 	}
 	if (!nsj->njc.keep_env()) {
