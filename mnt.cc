@@ -493,7 +493,15 @@ static bool initCloneNs(nsj_t* nsj) {
 	 * final jail may intentionally omit /proc. */
 	if (!nsj->mnt_newapi) {
 		for (auto& mpt : mounted_mpts) {
-			if (!legacy::remountPt(mpt, *destdir) && mpt.mpt->mandatory()) {
+			/*
+			 * A mandatory:false mount tolerates failing to attach at all,
+			 * but once attached, losing MS_RDONLY (whose final application
+			 * is deferred to this remount pass) leaves a writable mount the
+			 * operator explicitly configured read-only. Fail closed on that
+			 * regardless of the mandatory flag.
+			 */
+			if (!legacy::remountPt(mpt, *destdir) &&
+			    (mpt.mpt->mandatory() || (mpt.flags & MS_RDONLY))) {
 				return false;
 			}
 		}
@@ -563,7 +571,15 @@ static bool initCloneNs(nsj_t* nsj) {
 		if (!nsj->mnt_newapi) {
 			continue;
 		}
-		if (!newapi::remountPt(mpt) && mpt.mpt->mandatory()) {
+		/*
+		 * A mandatory:false mount tolerates failing to attach at all, but
+		 * once attached, losing MS_RDONLY (whose final application is
+		 * deferred to remountPt()) leaves a writable mount the operator
+		 * explicitly configured read-only. Fail closed on that regardless
+		 * of the mandatory flag.
+		 */
+		if (!newapi::remountPt(mpt) &&
+		    (mpt.mpt->mandatory() || (mpt.flags & MS_RDONLY))) {
 			return false;
 		}
 	}
