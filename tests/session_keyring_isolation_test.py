@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Exercise session-keyring isolation across sequential LISTEN requests."""
+"""Test session-keyring isolation for every nsjail execution mode."""
 
+import selectors
 import socket
 import subprocess
 import sys
 import time
+
+
+PASS = "PASS: inherited session-keyring canary is not visible"
+VULNERABLE = "VULNERABLE: inherited session-keyring canary is visible"
 
 
 class KeyringTestSkipped(Exception):
@@ -17,7 +22,107 @@ def available_port():
         return sock.getsockname()[1]
 
 
-def run_case(nsjail, test_binary, allow_keyctl):
+def skip_if_unavailable(output):
+    if "SKIP:" in output:
+        raise KeyringTestSkipped(output.strip())
+
+
+def assert_isolated(mode, output, returncode):
+    skip_if_unavailable(output)
+    if VULNERABLE in output or PASS not in output or returncode != 0:
+        raise RuntimeError(f"{mode} isolation failed (exit={returncode}):\n{output}")
+    print(f"PASS: {mode} session-keyring isolation")
+
+
+def run_one_shot(nsjail, test_binary, mode):
+    command = [
+        test_binary,
+        "--server",
+        nsjail,
+        "-q",
+        mode,
+        "--disable_clone_newnet",
+        "--chroot",
+        "/",
+        "--",
+        test_binary,
+        "--probe",
+    ]
+    result = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert_isolated(mode, result.stdout, result.returncode)
+
+
+def run_rerun(nsjail, test_binary):
+    command = [
+        test_binary,
+        "--server",
+        nsjail,
+        "-q",
+        "-Mr",
+        "--disable_clone_newnet",
+        "--chroot",
+        "/",
+        "--",
+        test_binary,
+    ]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    output = []
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    try:
+        process.stdin.write("seed\nprobe\n")
+        process.stdin.flush()
+        process.stdin.close()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            for key, _ in selector.select(timeout=0.25):
+                line = key.fileobj.readline()
+                if not line:
+                    continue
+                output.append(line)
+                text = "".join(output)
+                skip_if_unavailable(text)
+                if VULNERABLE in text:
+                    raise RuntimeError(f"-Mr isolation failed:\n{text}")
+                if PASS in text:
+                    print("PASS: -Mr session-keyring isolation")
+                    return
+            if process.poll() is not None:
+                output.append(process.stdout.read())
+                break
+        text = "".join(output)
+        if PASS in text and VULNERABLE not in text:
+            print("PASS: -Mr session-keyring isolation")
+            return
+        raise RuntimeError(f"-Mr isolation failed or timed out:\n{text}")
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def run_listen(nsjail, test_binary, explicit_keyctl_allow):
     port = available_port()
     command = [
         test_binary,
@@ -33,30 +138,27 @@ def run_case(nsjail, test_binary, allow_keyctl):
         "--chroot",
         "/",
     ]
-    if allow_keyctl:
+    if explicit_keyctl_allow:
         command.extend(["--seccomp_string", "ALLOW { keyctl } DEFAULT ALLOW"])
     command.extend(["--", test_binary])
-
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
 
     def request(role):
         deadline = time.monotonic() + 10
-        conn = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 output = process.communicate()[0]
-                if output.strip().startswith("SKIP:"):
-                    raise KeyringTestSkipped(output.strip())
-                raise RuntimeError(f"nsjail exited before {role} request:\n{output}")
+                skip_if_unavailable(output)
+                raise RuntimeError(f"nsjail exited before {role}:\n{output}")
             try:
                 conn = socket.create_connection(("127.0.0.1", port), timeout=0.5)
                 break
             except OSError:
                 time.sleep(0.05)
-        if conn is None:
-            raise RuntimeError(f"timed out connecting for {role} request")
+        else:
+            raise RuntimeError(f"timed out connecting for {role}")
 
         try:
             conn.settimeout(10)
@@ -76,42 +178,86 @@ def run_case(nsjail, test_binary, allow_keyctl):
 
     try:
         seed_output = request("seed")
-        transfer_succeeded = (
-            "PASS: seed request transferred its canary keyring to the listener" in seed_output
-        )
-        transfer_skipped = (
-            "SKIP: kernel denied KEYCTL_SESSION_TO_PARENT in this test setup" in seed_output
-        )
-        if not transfer_succeeded and not transfer_skipped:
-            if process.poll() is None:
-                process.terminate()
-            server_output = process.communicate(timeout=3)[0]
-            raise RuntimeError(
-                f"could not verify the seed request:\n{seed_output}\n{server_output}"
-            )
-
+        skip_if_unavailable(seed_output)
+        if "PASS: seed request transferred its canary keyring to the supervisor" not in seed_output:
+            raise RuntimeError(f"LISTEN seed failed:\n{seed_output}")
         probe_output = request("probe")
-        if "VULNERABLE: canary from the listener's session keyring is visible" in probe_output:
-            if process.poll() is None:
-                process.terminate()
-            server_output = process.communicate(timeout=3)[0]
-            raise RuntimeError(
-                "a later request inherited the listener's session keyring:\n"
-                f"seed output:\n{seed_output}\nprobe output:\n{probe_output}\n"
-                f"nsjail output:\n{server_output}"
-            )
-        if "PASS: canary from the listener's session keyring is not visible" not in probe_output:
-            if process.poll() is None:
-                process.terminate()
-            server_output = process.communicate(timeout=3)[0]
-            raise RuntimeError(
-                f"cross-request isolation test failed:\n{probe_output}\n{server_output}"
-            )
-
-        print(f"PASS: LISTEN mode, allow_keyctl={allow_keyctl}")
-        print(seed_output.strip())
-        print(probe_output.strip())
+        assert_isolated(f"-Ml explicit_keyctl_allow={explicit_keyctl_allow}", probe_output, 0)
     finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def run_selective_enosys(nsjail, test_binary):
+    command = [
+        test_binary,
+        "--server",
+        "--seccomp-enosys",
+        nsjail,
+        "-q",
+        "-Mr",
+        "--disable_clone_newnet",
+        "--chroot",
+        "/",
+        "--",
+        test_binary,
+        "--probe",
+    ]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    output = []
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    try:
+        process.stdin.write("probe\n")
+        process.stdin.flush()
+        process.stdin.close()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                output.append(process.stdout.read())
+                break
+            for key, _ in selector.select(timeout=0.25):
+                line = key.fileobj.readline()
+                if not line:
+                    continue
+                output.append(line)
+                text = "".join(output)
+                skip_if_unavailable(text)
+                if VULNERABLE in line:
+                    raise RuntimeError(
+                        f"selective ENOSYS filter bypassed isolation:\n{text}"
+                    )
+        text = "".join(output)
+        if process.poll() is None:
+            raise RuntimeError(f"selective ENOSYS test timed out:\n{text}")
+        if VULNERABLE in text:
+            raise RuntimeError(f"selective ENOSYS filter bypassed isolation:\n{text}")
+        if process.returncode == 0:
+            raise RuntimeError(
+                f"worker unexpectedly ran despite the failed join syscall:\n{text}"
+            )
+        if "keyctl(KEYCTL_JOIN_SESSION_KEYRING)" not in text:
+            raise RuntimeError(f"worker failed for an unexpected reason:\n{text}")
+        print(
+            "PASS: selective ENOSYS caused worker startup failure "
+            f"(exit={process.returncode})"
+        )
+    finally:
+        selector.close()
         if process.poll() is None:
             process.terminate()
             try:
@@ -126,9 +272,14 @@ def run_case(nsjail, test_binary, allow_keyctl):
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(f"usage: {sys.argv[0]} NSJAIL TEST_BINARY")
+    nsjail, test_binary = sys.argv[1:]
     try:
-        run_case(sys.argv[1], sys.argv[2], allow_keyctl=False)
-        run_case(sys.argv[1], sys.argv[2], allow_keyctl=True)
+        run_listen(nsjail, test_binary, explicit_keyctl_allow=False)
+        run_listen(nsjail, test_binary, explicit_keyctl_allow=True)
+        run_rerun(nsjail, test_binary)
+        run_one_shot(nsjail, test_binary, "-Mo")
+        run_one_shot(nsjail, test_binary, "-Me")
+        run_selective_enosys(nsjail, test_binary)
     except KeyringTestSkipped as skipped:
         print(skipped)
 

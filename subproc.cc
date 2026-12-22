@@ -216,14 +216,10 @@ static void newProc(
 		return;
 	}
 
-	/* LISTEN and RERUN reuse the supervisor, so give each worker a fresh ring. */
-	if ((nsj->njc.mode() == nsjail::Mode::LISTEN ||
-	     nsj->njc.mode() == nsjail::Mode::RERUN) &&
-	    syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0) == -1 && errno != ENOSYS) {
+	if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0) == -1) {
 		PLOG_E("keyctl(KEYCTL_JOIN_SESSION_KEYRING)");
 		return;
 	}
-
 	if (!nsj->njc.keep_env()) {
 		clearenv();
 	}
