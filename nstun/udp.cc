@@ -387,11 +387,13 @@ static void handle_host_udp_control(Context* ctx, UdpFlow* flow, uint32_t events
 }
 
 void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(udp_hdr)) {
+	auto datagram = udp_datagram(payload);
+	if (!datagram) {
+		LOG_D("Invalid IPv4 UDP length, dropping");
 		return;
 	}
 
-	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(payload.data());
+	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(datagram->data());
 	uint16_t guest_port = ntohs(udp->source);
 	uint16_t dest_port = ntohs(udp->dest);
 
@@ -401,9 +403,9 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		    .daddr = ip->daddr,
 		    .zero = 0,
 		    .protocol = IPPROTO_UDP,
-		    .len = htons(payload.size())};
+		    .len = htons(datagram->size())};
 		uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-		csum = compute_checksum_part(payload.data(), payload.size(), csum);
+		csum = compute_checksum_part(datagram->data(), datagram->size(), csum);
 		if (finalize_checksum(csum) != 0) {
 			LOG_D("Invalid IPv4 UDP checksum, dropping");
 			return;
@@ -522,7 +524,7 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		}
 	}
 
-	auto data_span = payload.subspan(sizeof(udp_hdr));
+	auto data_span = datagram->subspan(sizeof(udp_hdr));
 	const uint8_t* data = data_span.data();
 	size_t data_len = data_span.size();
 
@@ -885,21 +887,25 @@ static void udp_send_packet6(Context* ctx, const uint8_t* saddr, const uint8_t* 
 }
 
 void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payload) {
-	if (payload.size() < sizeof(udp_hdr)) return;
+	auto datagram = udp_datagram(payload);
+	if (!datagram) {
+		LOG_D("Invalid IPv6 UDP length, dropping");
+		return;
+	}
 
-	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(payload.data());
+	const udp_hdr* udp = reinterpret_cast<const udp_hdr*>(datagram->data());
 	uint16_t guest_port = ntohs(udp->source);
 	uint16_t dest_port = ntohs(udp->dest);
 
 	/* Validate UDP checksum (mandatory for IPv6 per RFC 8200 §8.1) */
 	{
 		pseudo_hdr6 phdr = {};
-		phdr.len = htonl(payload.size());
+		phdr.len = htonl(datagram->size());
 		phdr.next_header = IPPROTO_UDP;
 		memcpy(phdr.saddr, ip->saddr, sizeof(phdr.saddr));
 		memcpy(phdr.daddr, ip->daddr, sizeof(phdr.daddr));
 		uint32_t csum = compute_checksum_part(&phdr, sizeof(phdr), 0);
-		csum = compute_checksum_part(payload.data(), payload.size(), csum);
+		csum = compute_checksum_part(datagram->data(), datagram->size(), csum);
 		if (finalize_checksum(csum) != 0) {
 			LOG_D("Invalid IPv6 UDP checksum, dropping");
 			return;
@@ -920,7 +926,7 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		return;
 	} else if (rule.action == NSTUN_ACTION_REJECT) {
 		LOG_D("IPv6 UDP flow %u -> %u rejected by policy", guest_port, dest_port);
-		send_icmp6_error(ctx, ip, sizeof(ip6_hdr) + payload.size(), ICMP6_DST_UNREACH,
+		send_icmp6_error(ctx, ip, sizeof(ip6_hdr) + datagram->size(), ICMP6_DST_UNREACH,
 		    ICMP6_DST_UNREACH_NOPORT);
 		return;
 	} else if (rule.action == NSTUN_ACTION_ENCAP_CONNECT) {
@@ -1022,7 +1028,7 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		}
 	}
 
-	auto data_span = payload.subspan(sizeof(udp_hdr));
+	auto data_span = datagram->subspan(sizeof(udp_hdr));
 	const uint8_t* data = data_span.data();
 	size_t data_len = data_span.size();
 
