@@ -167,7 +167,7 @@ Don't use CLONE_NEWNET. Enable global networking inside the jail
 Don't use CLONE_NEWUSER. Requires euid==0
 .TP
 \fB\-\-disable_clone_newns\fR
-Don't use CLONE_NEWNS
+Don't use CLONE_NEWNS. Only \-\-chroot is applied then (never read-only), other mandatory mounts are rejected
 .TP
 \fB\-\-disable_clone_newpid\fR
 Don't use CLONE_NEWPID

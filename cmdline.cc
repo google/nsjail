@@ -128,7 +128,7 @@ static const struct custom_option custom_opts[] = {
     { { "persona_addr_no_randomize", no_argument, nullptr, 0x0305 }, "personality(ADDR_NO_RANDOMIZE)" },
     { { "disable_clone_newnet", no_argument, nullptr, 'N' }, "Don't use CLONE_NEWNET. Enable global networking inside the jail" },
     { { "disable_clone_newuser", no_argument, nullptr, 0x0402 }, "Don't use CLONE_NEWUSER. Requires euid==0" },
-    { { "disable_clone_newns", no_argument, nullptr, 0x0403 }, "Don't use CLONE_NEWNS" },
+    { { "disable_clone_newns", no_argument, nullptr, 0x0403 }, "Don't use CLONE_NEWNS. Only --chroot is applied then (never read-only), other mandatory mounts are rejected" },
     { { "disable_clone_newpid", no_argument, nullptr, 0x0404 }, "Don't use CLONE_NEWPID" },
     { { "disable_clone_newipc", no_argument, nullptr, 0x0405 }, "Don't use CLONE_NEWIPC" },
     { { "disable_clone_newuts", no_argument, nullptr, 0x0406 }, "Don't use CLONE_NEWUTS" },
@@ -1209,6 +1209,23 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 
 	if (nsj->njc.daemon() && !logs::logSet()) {
 		logs::logFile(_LOG_DEFAULT_FILE, STDERR_FILENO);
+	}
+	/*
+	 * Without CLONE_NEWNS only --chroot is applied (see mnt::initNs()), so the jail would run
+	 * without the requested mounts. Has to be checked before setupMounts() adds the implicit
+	 * entries for --chroot and /proc.
+	 */
+	if (!nsj->njc.clone_newns()) {
+		for (const auto& mpt : nsj->njc.mount()) {
+			if (mpt.mandatory()) {
+				LOG_E("Mount point %s requires CLONE_NEWNS", QC(mpt.dst()));
+				return nullptr;
+			}
+		}
+		if (!nsj->chroot.empty() && !nsj->is_root_rw) {
+			LOG_W("--chroot %s will not be read-only without CLONE_NEWNS",
+			    QC(nsj->chroot));
+		}
 	}
 	if (!setupMounts(nsj.get())) {
 		return nullptr;
