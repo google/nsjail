@@ -393,7 +393,7 @@ void push_to_guest(Context* ctx, TcpFlow* flow, bool single_segment) {
 						tcp_advance_snd_max(flow);
 						flow->fin_sent = true;
 						if (!had_in_flight) {
-							flow->last_rto_activity = time(NULL);
+							flow->last_rto_activity = monotonic_seconds();
 							had_in_flight = true;
 						}
 					}
@@ -427,7 +427,7 @@ void push_to_guest(Context* ctx, TcpFlow* flow, bool single_segment) {
 		flow->seq_to_guest += to_send;
 		tcp_advance_snd_max(flow);
 		if (!had_in_flight) {
-			flow->last_rto_activity = time(NULL);
+			flow->last_rto_activity = monotonic_seconds();
 			had_in_flight = true;
 		}
 		if (single_segment) {
@@ -610,7 +610,7 @@ static void handle_socks5_connecting_host(Context* ctx, TcpFlow* flow, int fd) {
 	tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK);
 	flow->seq_to_guest++;
 	tcp_advance_snd_max(flow);
-	flow->last_rto_activity = time(NULL);
+	flow->last_rto_activity = monotonic_seconds();
 }
 
 static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
@@ -659,7 +659,7 @@ static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 	tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK);
 	flow->seq_to_guest++;
 	tcp_advance_snd_max(flow);
-	flow->last_rto_activity = time(NULL);
+	flow->last_rto_activity = monotonic_seconds();
 	/* Any buffered tunnelled payload in tx_buffer is pushed once the guest ACKs SYN-ACK. */
 }
 
@@ -765,7 +765,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 		flow->peer_wscale = tcp_parse_wscale(tcp, doff);
 		flow->peer_window = ntohs(tcp->window);
 		flow->dup_ack_count = 0;
-		flow->last_rto_activity = time(NULL);
+		flow->last_rto_activity = monotonic_seconds();
 		flow->syn_acked = true;
 
 		tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_ACK);
@@ -789,7 +789,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 			tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK);
 			flow->seq_to_guest = flow->ack_from_guest + 1;
 			tcp_advance_snd_max(flow);
-			flow->last_rto_activity = time(NULL);
+			flow->last_rto_activity = monotonic_seconds();
 			return;
 		}
 
@@ -884,7 +884,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 					flow->seq_to_guest = ack;
 				}
 				flow->dup_ack_count = 0;
-				flow->last_rto_activity = time(NULL);
+				flow->last_rto_activity = monotonic_seconds();
 				if (!flow->syn_acked) {
 					flow->syn_acked = true;
 					acked_bytes--;
@@ -959,7 +959,7 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 								flow->dup_ack_count = 2;
 							} else {
 								flow->last_rto_activity =
-								    time(NULL);
+								    monotonic_seconds();
 							}
 							flow->seq_to_guest = saved_seq;
 						}
@@ -1059,7 +1059,7 @@ static void init_outbound_flow_common(TcpFlow* flow, int fd, bool is_ipv6, Proxy
 	flow->epoll_in_disabled = false;
 	flow->host_fd_in_epoll = true;
 	flow->inbound = false;
-	flow->last_active = time(NULL);
+	flow->last_active = monotonic_seconds();
 	flow->last_rto_activity = flow->last_active;
 }
 
@@ -1116,7 +1116,7 @@ void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 
 	if (it != ctx->ipv4_tcp_flows_by_key.end()) {
 		flow = it->second.get();
-		flow->last_active = time(NULL);
+		flow->last_active = monotonic_seconds();
 	} else {
 		if (flow_limit_reached(ctx->ipv4_tcp_flows_by_key.size(),
 			ctx->ipv6_tcp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -1225,7 +1225,7 @@ void handle_host_tcp_connected(Context* ctx, TcpFlow* flow, int fd) {
 		tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_SYN | NSTUN_TCP_FLAG_ACK);
 		flow->seq_to_guest++;
 		tcp_advance_snd_max(flow);
-		flow->last_rto_activity = time(NULL);
+		flow->last_rto_activity = monotonic_seconds();
 		return;
 
 	case ProxyMode::HTTP_CONNECT: {
@@ -1290,7 +1290,7 @@ void handle_host_tcp_data_eof(Context* ctx, TcpFlow* flow, int fd) {
 
 void handle_host_tcp(Context* ctx, TcpFlow* flow, uint32_t events) {
 	int fd = flow->host_fd;
-	flow->last_active = time(NULL);
+	flow->last_active = monotonic_seconds();
 
 	LOG_D("handle_host_tcp fd=%d, events=0x%x, state=%d", fd, events, (int)flow->state);
 
@@ -1541,7 +1541,7 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 	flow->syn_acked = false;
 	flow->fin_acked = false;
 	flow->proxy_mode = ProxyMode::NONE; /* Proxies not supported for inbound */
-	flow->last_active = time(NULL);
+	flow->last_active = monotonic_seconds();
 	flow->last_rto_activity = flow->last_active;
 	flow->inbound = true;
 
@@ -1666,7 +1666,7 @@ void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 
 	if (it != ctx->ipv6_tcp_flows_by_key.end()) {
 		flow = it->second.get();
-		flow->last_active = time(NULL);
+		flow->last_active = monotonic_seconds();
 	} else {
 		if (flow_limit_reached(ctx->ipv4_tcp_flows_by_key.size(),
 			ctx->ipv6_tcp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {

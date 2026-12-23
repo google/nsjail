@@ -794,13 +794,28 @@ static bool ifaceConfig(const std::string& iface, const std::string& ip, const s
 	return true;
 }
 
+static bool parseCidrMask(const std::string& s, int max_mask, int* mask) {
+	const char* begin = s.c_str();
+	char* end = nullptr;
+	errno = 0;
+	long val = strtol(begin, &end, 10);
+	if (end == begin || *end != '\0' || errno == ERANGE || val < 0 || val > max_mask) {
+		LOG_E("Invalid CIDR mask: '%s' (expected 0-%d)", s.c_str(), max_mask);
+		return false;
+	}
+	*mask = static_cast<int>(val);
+	return true;
+}
+
 static bool parseIp(const std::string& ip_str, struct in_addr* addr, int* mask) {
 	size_t slash = ip_str.find('/');
 	std::string ip = ip_str;
 	*mask = 32;
 	if (slash != std::string::npos) {
 		ip = ip_str.substr(0, slash);
-		*mask = std::stoi(ip_str.substr(slash + 1));
+		if (!parseCidrMask(ip_str.substr(slash + 1), 32, mask)) {
+			return false;
+		}
 	}
 	return inet_pton(AF_INET, ip.c_str(), addr) == 1;
 }
@@ -811,7 +826,9 @@ static bool parseIp6(const std::string& ip_str, struct in6_addr* addr, int* mask
 	*mask = 128;
 	if (slash != std::string::npos) {
 		ip = ip_str.substr(0, slash);
-		*mask = std::stoi(ip_str.substr(slash + 1));
+		if (!parseCidrMask(ip_str.substr(slash + 1), 128, mask)) {
+			return false;
+		}
 	}
 	return inet_pton(AF_INET6, ip.c_str(), addr) == 1;
 }

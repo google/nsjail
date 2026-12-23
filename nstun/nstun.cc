@@ -46,7 +46,7 @@ Context::~Context() {
 }
 
 static void garbage_collect(Context* ctx) {
-	time_t now = time(NULL);
+	time_t now = monotonic_seconds();
 
 	auto do_gc = [&](auto& map) {
 		std::vector<Flow*> stale_flows;
@@ -124,7 +124,7 @@ static void networkLoop(Context* ctx) {
 	static constexpr size_t TUN_FRAME_BUF_SIZE = NSTUN_MTU + 4;
 	auto buf = std::make_unique<uint8_t[]>(TUN_FRAME_BUF_SIZE);
 	struct epoll_event events[64];
-	time_t last_gc = time(NULL);
+	time_t last_gc = monotonic_seconds();
 
 	while (true) {
 		int nfds = epoll_wait(ctx->epoll_fd, events, 64, 1000); /* 1s timeout */
@@ -171,7 +171,7 @@ static void networkLoop(Context* ctx) {
 		/* Run GC after draining epoll events and TUN frames so closing a stale
 		 * flow FD cannot let accept4()/socket() reuse that FD number before
 		 * stale entries in this events[] batch are dispatched. */
-		time_t now = time(NULL);
+		time_t now = monotonic_seconds();
 		if (now - last_gc >= 2) {
 			garbage_collect(ctx);
 			last_gc = now;
