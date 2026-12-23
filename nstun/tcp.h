@@ -59,6 +59,7 @@ struct TcpFlow : public Flow {
 	/* Here, we just queue it to send. */
 	std::vector<uint8_t> tx_buffer;
 	size_t tx_acked_offset = 0;
+	size_t tx_budget_reserved = 0;
 
 	/* Buffer for accumulating proxy handshake responses (SOCKS5/HTTP CONNECT) */
 	std::vector<uint8_t> proxy_rx_buffer;
