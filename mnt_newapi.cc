@@ -493,7 +493,6 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	    .flags = 0,
 	    .is_dir = true,
 	    .mounted = false,
-	    .submounts_restricted = false,
 	    .fd = -1,
 	    .src_fd = -1,
 	};
