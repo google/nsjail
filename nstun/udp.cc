@@ -375,7 +375,7 @@ static const UdpStateHandlers kUdpStateTable[] = {
 };
 
 static void handle_host_udp_control(Context* ctx, UdpFlow* flow, uint32_t events) {
-	flow->last_active = time(NULL);
+	flow->last_active = monotonic_seconds();
 
 	size_t state_idx = static_cast<size_t>(flow->state);
 	if (state_idx >= sizeof(kUdpStateTable) / sizeof(kUdpStateTable[0])) {
@@ -435,7 +435,7 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 	auto it = ctx->ipv4_udp_flows_by_key.find(key4);
 	if (it != ctx->ipv4_udp_flows_by_key.end()) {
 		flow = it->second.get();
-		flow->last_active = time(NULL);
+		flow->last_active = monotonic_seconds();
 	} else {
 		if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
 			ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -451,7 +451,7 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		flow->tcp_fd = -1;
 		flow->is_ipv6 = false;
 		flow->key4 = key4;
-		flow->last_active = time(NULL);
+		flow->last_active = monotonic_seconds();
 		flow->is_redirected = (rule.redirect_ip4 != 0 || rule.redirect_port != 0);
 		flow->orig_dest_ip4 = ip->daddr;
 		flow->orig_dest_port = dest_port;
@@ -580,7 +580,7 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 
 static void handle_host_udp(Context* ctx, UdpFlow* flow) {
 	int fd = flow->host_fd;
-	flow->last_active = time(NULL);
+	flow->last_active = monotonic_seconds();
 
 	constexpr int VLEN = 64;
 	struct mmsghdr msgs[VLEN];
@@ -737,7 +737,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			auto it = ctx->ipv6_udp_flows_by_key.find(key6);
 			if (it != ctx->ipv6_udp_flows_by_key.end()) {
 				flow = it->second.get();
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 			} else {
 				if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
 					ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -749,7 +749,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->host_fd = listen_fd;
 				flow->is_ipv6 = true;
 				flow->key6 = key6;
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 				flow->is_redirected = true;
 				flow->use_socks5 = false;
 				flow->state = UdpSocks5State::ESTABLISHED;
@@ -811,7 +811,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			auto it = ctx->ipv4_udp_flows_by_key.find(key4);
 			if (it != ctx->ipv4_udp_flows_by_key.end()) {
 				flow = it->second.get();
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 			} else {
 				if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
 					ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -823,7 +823,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->is_ipv6 = false;
 				flow->host_fd = listen_fd;
 				flow->key4 = key4;
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 				flow->is_redirected = true;
 				flow->use_socks5 = false;
 				flow->state = UdpSocks5State::ESTABLISHED;
@@ -933,7 +933,7 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 	auto it = ctx->ipv6_udp_flows_by_key.find(key6);
 	if (it != ctx->ipv6_udp_flows_by_key.end()) {
 		flow = it->second.get();
-		flow->last_active = time(NULL);
+		flow->last_active = monotonic_seconds();
 	} else {
 		if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
 			ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -949,7 +949,7 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		flow->tcp_fd = -1;
 		flow->is_ipv6 = true;
 		flow->key6 = key6;
-		flow->last_active = time(NULL);
+		flow->last_active = monotonic_seconds();
 		flow->is_redirected = (rule.has_redirect_ip6 || rule.redirect_port != 0);
 		memcpy(flow->orig_dest_ip6, ip->daddr, sizeof(flow->orig_dest_ip6));
 		flow->orig_dest_port = dest_port;

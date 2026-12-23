@@ -18,6 +18,12 @@
 
 namespace nstun {
 
+inline time_t monotonic_seconds() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
 constexpr size_t NSTUN_MAX_FLOWS = 1024;
 constexpr size_t NSTUN_MAX_TCP_RX_BUFFERED_BYTES = 64 * 1024 * 1024;
 

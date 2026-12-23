@@ -210,7 +210,7 @@ void handle_icmp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payl
 
 			if (it != ctx->ipv6_icmp_flows_by_key.end()) {
 				flow = it->second.get();
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 			} else {
 				if (flow_limit_reached(ctx->ipv4_icmp_flows_by_key.size(),
 					ctx->ipv6_icmp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -248,7 +248,7 @@ void handle_icmp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payl
 				flow->host_fd = fd;
 				flow->is_ipv6 = true;
 				flow->key6 = key6;
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 				flow->is_redirected = rule.has_redirect_ip6;
 				memcpy(flow->orig_dest_ip6, ip->daddr, sizeof(flow->orig_dest_ip6));
 				memcpy(flow->host_peer_ip6,
@@ -332,7 +332,7 @@ void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payl
 
 			if (it != ctx->ipv4_icmp_flows_by_key.end()) {
 				flow = it->second.get();
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 			} else {
 				if (flow_limit_reached(ctx->ipv4_icmp_flows_by_key.size(),
 					ctx->ipv6_icmp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
@@ -376,7 +376,7 @@ void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payl
 				flow->host_fd = fd;
 				flow->is_ipv6 = false;
 				flow->key4 = key4;
-				flow->last_active = time(NULL);
+				flow->last_active = monotonic_seconds();
 				flow->is_redirected = (rule.redirect_ip4 != 0);
 				flow->orig_dest_ip4 = ip->daddr;
 				flow->host_peer_ip4 =
@@ -411,7 +411,7 @@ void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payl
 
 static void handle_host_icmp(Context* ctx, IcmpFlow* flow) {
 	int fd = flow->host_fd;
-	flow->last_active = time(NULL);
+	flow->last_active = monotonic_seconds();
 
 	constexpr int VLEN = 64;
 	struct mmsghdr msgs[VLEN];
