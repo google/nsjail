@@ -254,8 +254,8 @@ bool initNs(nsj_t* nsj) {
 	for (ssize_t i = 0; i < nsj->njc.cap_size(); i++) {
 		int cap = nameToVal(nsj->njc.cap(i).c_str());
 		if (cap == -1) {
-			LOG_W("Unknown capability: %s", nsj->njc.cap(i).c_str());
-			continue;
+			LOG_E("Unknown capability: %s", nsj->njc.cap(i).c_str());
+			return false;
 		}
 		if (!getPermitted(cap_data, cap)) {
 			LOG_W("Capability %s is not permitted in the namespace",
@@ -303,12 +303,14 @@ bool initNs(nsj_t* nsj) {
 	for (ssize_t i = 0; i < nsj->njc.cap_size(); i++) {
 		int cap = nameToVal(nsj->njc.cap(i).c_str());
 		if (cap == -1) {
-			continue;
+			LOG_E("Unknown capability: %s", nsj->njc.cap(i).c_str());
+			return false;
 		}
 		if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, (unsigned long)cap, 0UL, 0UL) ==
 		    -1) {
-			PLOG_W("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, %s)",
+			PLOG_E("prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, %s)",
 			    capToStr(cap).c_str());
+			return false;
 		} else {
 			dbgmsg.append(" ").append(capToStr(cap));
 		}
