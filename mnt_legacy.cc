@@ -677,7 +677,15 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 			}
 			if (mp != dst_path && mp.compare(0, prefix.size(), prefix) == 0 &&
 			    !remountOne(mp, mpt)) {
-				/* Best-effort; remountOne logs any submount it cannot re-flag */
+				/*
+				 * Fail closed: a submount that could not be re-flagged may stay
+				 * writable/suid/exec under a read-only/nosuid/noexec bind.
+				 * remountOne() already logged the failure; report it so a
+				 * mandatory mount aborts instead of continuing.
+				 */
+				free(line);
+				fclose(f);
+				return false;
 			}
 		}
 		if (ferror(f)) {
