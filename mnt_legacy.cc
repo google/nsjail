@@ -65,7 +65,6 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	    .flags = 0,
 	    .is_dir = true,
 	    .mounted = false,
-	    .submounts_restricted = false,
 	    .fd = -1,
 	    .src_fd = -1,
 	};
@@ -212,7 +211,6 @@ static bool mountWithDynamicContent(mount_t* mpt, const std::string& mount_dst,
 	}
 
 	mpt->mounted = true;
-	mpt->submounts_restricted = true;
 	return true;
 }
 
@@ -362,6 +360,8 @@ static RestrictSubtreeResult restrictSubtreeWithSetattr(
 }
 #endif
 
+static bool restrictSubtreeWithMountinfo(const mnt::mount_t& mpt, const std::string& root_dir);
+
 static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpdir) {
 	LOG_D("Mounting (legacy): %s", mnt::describeMountPt(*mpt->mpt).c_str());
 
@@ -493,9 +493,13 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 		switch (restrictSubtreeWithSetattr(
 		    parent_fd, basename, newroot, mpt->dst, mpt->flags)) {
 		case RestrictSubtreeResult::kRestricted:
-			mpt->submounts_restricted = true;
 			break;
 		case RestrictSubtreeResult::kUnsupported:
+			if (!restrictSubtreeWithMountinfo(*mpt, newroot)) {
+				/* remountPt() still has to restrict the top of an optional mount */
+				mpt->mounted = true;
+				return false;
+			}
 			break;
 		case RestrictSubtreeResult::kFailed:
 			return false;
@@ -539,7 +543,7 @@ static unsigned long computeRemountFlags(const mount_t& mpt, const struct statvf
 	return MS_REMOUNT | MS_BIND | (mpt.flags & per_mountpoint_flags) | currentMountFlags(vfs);
 }
 
-static bool remountOne(const std::string& path, const mnt::mount_t& mpt) {
+static bool remountOne(const std::string& path, const mnt::mount_t& mpt, bool keep_ro) {
 	struct statvfs vfs;
 	if (TEMP_FAILURE_RETRY(statvfs(path.c_str(), &vfs)) == -1) {
 		PLOG_W("statvfs('%s')", path.c_str());
@@ -547,6 +551,9 @@ static bool remountOne(const std::string& path, const mnt::mount_t& mpt) {
 	}
 
 	unsigned long flags = computeRemountFlags(mpt, vfs);
+	if (keep_ro && (vfs.f_flag & ST_RDONLY)) {
+		flags |= MS_RDONLY;
+	}
 	LOG_D("Remounting '%s' with flags: %s", path.c_str(), mnt::flagsToStr(flags).c_str());
 
 	if (mount(path.c_str(), path.c_str(), nullptr, flags, nullptr) == -1) {
@@ -601,11 +608,9 @@ static bool decodeMountInfoPath(const char* begin, const char* end, std::string*
 	return true;
 }
 
-bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
-	if (!mpt.mounted || mpt.mpt->is_symlink()) {
-		return true;
-	}
-
+/* Canonical path of a mount point below root_dir, as reported by /proc/self/mountinfo. */
+static bool resolveMountDst(
+    const mnt::mount_t& mpt, const std::string& root_dir, std::string* dst_path) {
 	char* canonical_root_ptr = realpath(root_dir.c_str(), nullptr);
 	if (!canonical_root_ptr) {
 		PLOG_W("realpath('%s')", root_dir.c_str());
@@ -622,71 +627,91 @@ bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
 		PLOG_W("realpath('%s')", expected_dst.c_str());
 		return false;
 	}
-	std::string dst_path = normalizeMountPath(canonical_dst_path);
+	*dst_path = normalizeMountPath(canonical_dst_path);
 	free(canonical_dst_path);
-	if (dst_path != expected_dst) {
+	if (*dst_path != expected_dst) {
 		LOG_E("Refusing to remount %s: resolved path %s differs from expected %s",
-		    QC(mpt.dst), QC(dst_path), QC(expected_dst));
+		    QC(mpt.dst), QC(*dst_path), QC(expected_dst));
 		return false;
-	}
-
-	const bool top_ok = ((mpt.flags & MS_RDONLY) &&
-				applyMountSetattr(dst_path, mpt.flags, /*recursive=*/false)) ||
-			    remountOne(dst_path, mpt);
-	if (!top_ok) {
-		return false;
-	}
-
-	/*
-	 * Every bind is forced recursive (MS_REC), so a bind whose source subtree
-	 * contains nested mounts clones those submounts into the jail. If
-	 * restrictSubtreeWithSetattr() could not lock down the cloned subtree at
-	 * mount time (e.g. kernel < 5.12 or seccomp blocking mount_setattr), fall
-	 * back to walking /proc/self/mountinfo and re-flagging each submount.
-	 */
-	if ((mpt.flags & MS_REC) && !mpt.submounts_restricted) {
-		FILE* f = fopen("/proc/self/mountinfo", "re");
-		if (f == nullptr) {
-			PLOG_W("fopen('/proc/self/mountinfo')");
-			return false;
-		}
-
-		char* line = nullptr;
-		size_t len = 0;
-		const std::string prefix = dst_path + "/";
-		while (getline(&line, &len, f) != -1) {
-			/* mountinfo field 5 (0-indexed 4) is the mount point */
-			char* p = line;
-			for (int i = 0; i < 4 && p != nullptr; i++) {
-				p = strchr(p, ' ');
-				if (p != nullptr) {
-					p++;
-				}
-			}
-			if (p == nullptr) {
-				continue;
-			}
-			char* endp = strchr(p, ' ');
-			if (endp == nullptr) {
-				continue;
-			}
-			std::string mp;
-			if (!decodeMountInfoPath(p, endp, &mp)) {
-				LOG_W("Malformed mount point in /proc/self/mountinfo");
-				continue;
-			}
-			if (mp != dst_path && mp.compare(0, prefix.size(), prefix) == 0 &&
-			    !remountOne(mp, mpt)) {
-				/* Best-effort; remountOne logs any submount it cannot re-flag */
-			}
-		}
-		if (ferror(f)) {
-			PLOG_W("reading '/proc/self/mountinfo'");
-		}
-		free(line);
-		fclose(f);
 	}
 	return true;
+}
+
+/*
+ * Every bind is forced recursive (MS_REC), so a bind whose source subtree
+ * contains nested mounts clones those submounts into the jail. If
+ * restrictSubtreeWithSetattr() cannot lock down the cloned subtree (e.g. kernel
+ * < 5.12 or seccomp blocking mount_setattr), walk /proc/self/mountinfo and
+ * re-flag each submount instead.
+ *
+ * Like mount_setattr(), this may only add restrictions: MS_REMOUNT|MS_BIND
+ * without MS_RDONLY makes a mount writable, so submounts which are read-only on
+ * the host must keep MS_RDONLY even below a writable bind. Call it right after
+ * the bind, before other mount points are staged beneath it, so that only cloned
+ * submounts are affected.
+ */
+static bool restrictSubtreeWithMountinfo(const mnt::mount_t& mpt, const std::string& root_dir) {
+	std::string dst_path;
+	if (!resolveMountDst(mpt, root_dir, &dst_path)) {
+		return false;
+	}
+
+	FILE* f = fopen("/proc/self/mountinfo", "re");
+	if (f == nullptr) {
+		PLOG_W("fopen('/proc/self/mountinfo')");
+		return false;
+	}
+
+	char* line = nullptr;
+	size_t len = 0;
+	const std::string prefix = dst_path + "/";
+	while (getline(&line, &len, f) != -1) {
+		/* mountinfo field 5 (0-indexed 4) is the mount point */
+		char* p = line;
+		for (int i = 0; i < 4 && p != nullptr; i++) {
+			p = strchr(p, ' ');
+			if (p != nullptr) {
+				p++;
+			}
+		}
+		if (p == nullptr) {
+			continue;
+		}
+		char* endp = strchr(p, ' ');
+		if (endp == nullptr) {
+			continue;
+		}
+		std::string mp;
+		if (!decodeMountInfoPath(p, endp, &mp)) {
+			LOG_W("Malformed mount point in /proc/self/mountinfo");
+			continue;
+		}
+		if (mp != dst_path && mp.compare(0, prefix.size(), prefix) == 0 &&
+		    !remountOne(mp, mpt, /*keep_ro=*/true)) {
+			/* Best-effort; remountOne logs any submount it cannot re-flag */
+		}
+	}
+	if (ferror(f)) {
+		PLOG_W("reading '/proc/self/mountinfo'");
+	}
+	free(line);
+	fclose(f);
+	return true;
+}
+
+bool remountPt(mnt::mount_t& mpt, const std::string& root_dir) {
+	if (!mpt.mounted || mpt.mpt->is_symlink()) {
+		return true;
+	}
+
+	std::string dst_path;
+	if (!resolveMountDst(mpt, root_dir, &dst_path)) {
+		return false;
+	}
+
+	return ((mpt.flags & MS_RDONLY) &&
+		   applyMountSetattr(dst_path, mpt.flags, /*recursive=*/false)) ||
+	       remountOne(dst_path, mpt, /*keep_ro=*/false);
 }
 
 std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t>* mounted_mpts) {

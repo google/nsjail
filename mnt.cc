@@ -488,9 +488,8 @@ static bool initCloneNs(nsj_t* nsj) {
 		return false;
 	}
 
-	/* The legacy backend discovers nested mounts through /proc/self/mountinfo.
-	 * Apply its remount pass while the original procfs is still visible; the
-	 * final jail may intentionally omit /proc. */
+	/* The legacy backend remounts by path below destdir, so do it before the root
+	 * is switched. */
 	if (!nsj->mnt_newapi) {
 		for (auto& mpt : mounted_mpts) {
 			if (!legacy::remountPt(mpt, *destdir) && mpt.mpt->mandatory()) {
