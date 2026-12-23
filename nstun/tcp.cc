@@ -309,6 +309,10 @@ static void compact_tcp_rx_buffer(Context* ctx, TcpFlow* flow) {
 
 void tcp_destroy_flow(Context* ctx, TcpFlow* flow) {
 	release_tcp_rx_buffer(ctx, flow);
+	if (flow->tx_budget_reserved > 0) {
+		(void)ctx->tcp_tx_buffer_budget.release(flow->tx_budget_reserved);
+		flow->tx_budget_reserved = 0;
+	}
 	if (flow->host_fd != -1) {
 		if (flow->host_fd_in_epoll) {
 			epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, flow->host_fd, nullptr);
@@ -648,6 +652,12 @@ static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 
 	/* Anything after the headers is tunnelled payload - forward it */
 	if (rx.size() > end_of_headers) {
+		size_t payload_len = rx.size() - end_of_headers;
+		if (!ctx->tcp_tx_buffer_budget.try_reserve(payload_len)) {
+			tcp_rst_and_destroy(ctx, flow);
+			return;
+		}
+		flow->tx_budget_reserved += payload_len;
 		flow->tx_buffer.insert(
 		    flow->tx_buffer.end(), rx.data() + end_of_headers, rx.data() + rx.size());
 	}
@@ -665,9 +675,31 @@ static void handle_http_connect_wait_host(Context* ctx, TcpFlow* flow, int fd) {
 
 static void handle_data_transfer_host(Context* ctx, TcpFlow* flow, int fd) {
 	uint8_t buf[TCP_RECV_BUF_SIZE];
+	/* Aggregate host-to-guest budget, mirroring tcp_rx_buffer_budget:
+	 * per-flow backpressure alone lets NSTUN_MAX_FLOWS stalled flows
+	 * retain NSTUN_MAX_FLOWS times the per-flow high-water mark in
+	 * the supervisor. Cap the read to the remaining budget and pause
+	 * host reads when it is exhausted instead of consuming bytes we
+	 * cannot retain. */
+	size_t budget_left =
+	    ctx->tcp_tx_buffer_budget.limit() - ctx->tcp_tx_buffer_budget.used();
+	if (budget_left == 0) {
+		if (!flow->epoll_in_disabled) {
+			if (flow->host_fd_in_epoll) {
+				struct epoll_event ev = {
+				    .events = EPOLLERR | EPOLLHUP |
+					(flow->epoll_out_registered ? (uint32_t)EPOLLOUT : 0),
+				    .data = {.fd = fd}};
+				epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, fd, &ev);
+			}
+			flow->epoll_in_disabled = true;
+		}
+		return;
+	}
+	size_t recv_cap = std::min(sizeof(buf), budget_left);
 	ssize_t recv_len;
 	do {
-		recv_len = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		recv_len = recv(fd, buf, recv_cap, MSG_DONTWAIT);
 	} while (recv_len < 0 && errno == EINTR);
 	if (recv_len == 0) {
 		handle_host_tcp_data_eof(ctx, flow, fd);
@@ -679,6 +711,11 @@ static void handle_data_transfer_host(Context* ctx, TcpFlow* flow, int fd) {
 		return;
 	}
 
+	if (!ctx->tcp_tx_buffer_budget.try_reserve(static_cast<size_t>(recv_len))) {
+		tcp_rst_and_destroy(ctx, flow);
+		return;
+	}
+	flow->tx_budget_reserved += static_cast<size_t>(recv_len);
 	flow->tx_buffer.insert(flow->tx_buffer.end(), buf, buf + recv_len);
 
 	if (flow->tx_buffer.size() > TCP_TX_BUFFER_HARD_CAP) {
@@ -905,6 +942,12 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 				}
 
 				if (erase_len > 65536 || erase_len == flow->tx_buffer.size()) {
+					size_t release_len =
+					    std::min(erase_len, flow->tx_budget_reserved);
+					if (release_len > 0) {
+						(void)ctx->tcp_tx_buffer_budget.release(release_len);
+						flow->tx_budget_reserved -= release_len;
+					}
 					flow->tx_buffer.erase(flow->tx_buffer.begin(),
 					    flow->tx_buffer.begin() + erase_len);
 					flow->tx_acked_offset -= erase_len;
