@@ -351,12 +351,11 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 			}
 		}
 		if (mnt_fd < 0) {
-			static bool warned = false;
-			if (!warned) {
-				warned = true;
-				LOG_W("open_tree(source fd) failed, falling back to the source path");
-			}
-			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
+			PLOG_W(
+			    "open_tree(source fd=%d) failed for '%s'; refusing to "
+			    "fall back to path re-resolution",
+			    mpt->src_fd, mpt->src.c_str());
+			return false;
 		}
 	} else {
 		mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
