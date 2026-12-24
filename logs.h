@@ -88,6 +88,11 @@ enum llevel_t {
 void logMsg(enum llevel_t ll, const char* fn, int ln, bool perr, const char* fmt, ...)
     __attribute__((format(printf, 5, 6)));
 void logStop(int sig);
+/*
+ * Limit the calling thread to max_msgs INFO, WARNING and ERROR messages per window_sec
+ * seconds. The next message printed after that reports how many were dropped.
+ */
+void setThreadLogLimit(unsigned max_msgs, unsigned window_sec);
 void setLogLevel(enum llevel_t ll);
 enum llevel_t getLogLevel(void);
 void logFile(const std::string& log_file, int log_fd);

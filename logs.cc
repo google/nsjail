@@ -26,6 +26,7 @@
 #include <getopt.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,15 @@ static enum llevel_t _log_stderr_level = FATAL;
 static int _log_stderr_fd = -1;
 static bool _log_stderr_fd_isatty = false;
 static bool _log_stderr_fd_distinct = false;
+
+struct ThreadLogLimit {
+	unsigned max_msgs = 0; /* 0 means 'unlimited' */
+	unsigned window_sec = 0;
+	time_t window_start = 0;
+	unsigned printed = 0;
+	uint64_t suppressed = 0;
+};
+static thread_local ThreadLogLimit _log_limit;
 
 static bool fdIsatty(int fd) {
 	int saved_errno = errno;
@@ -166,6 +176,29 @@ static bool isHelp(enum llevel_t ll) {
 	return ll == HELP || ll == HELP_BOLD;
 }
 
+void setThreadLogLimit(unsigned max_msgs, unsigned window_sec) {
+	_log_limit = {.max_msgs = max_msgs, .window_sec = window_sec};
+}
+
+static bool threadLogLimitReached(enum llevel_t ll) {
+	if (_log_limit.max_msgs == 0 || (ll != INFO && ll != WARNING && ll != ERROR)) {
+		return false;
+	}
+	struct timespec now = {};
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (_log_limit.window_start == 0 ||
+	    now.tv_sec - _log_limit.window_start >= (time_t)_log_limit.window_sec) {
+		_log_limit.window_start = now.tv_sec;
+		_log_limit.printed = 0;
+	}
+	if (_log_limit.printed >= _log_limit.max_msgs) {
+		_log_limit.suppressed++;
+		return true;
+	}
+	_log_limit.printed++;
+	return false;
+}
+
 static void writeLogMsg(int fd, bool is_tty, const char* prefix, const std::string& msg) {
 	std::string out;
 	out.reserve(msg.size() + 16);
@@ -189,6 +222,9 @@ void logMsg(enum llevel_t ll, const char* fn, int ln, bool perr, const char* fmt
 	char strerr[512];
 	if (perr) {
 		snprintf(strerr, sizeof(strerr), "%s", strerror(errno));
+	}
+	if (threadLogLimitReached(ll)) {
+		return;
 	}
 	struct {
 		const char* const descr;
@@ -239,6 +275,12 @@ void logMsg(enum llevel_t ll, const char* fn, int ln, bool perr, const char* fmt
 	}
 	if (perr) {
 		msg.append(": ").append(strerr);
+	}
+	if (_log_limit.suppressed > 0) {
+		msg.append(" (")
+		    .append(std::to_string(_log_limit.suppressed))
+		    .append(" earlier messages suppressed)");
+		_log_limit.suppressed = 0;
 	}
 	/* End printing logs */
 
