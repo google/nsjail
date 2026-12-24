@@ -99,7 +99,7 @@ bool setNoDelay(int fd);
 inline bool existsAsDir(const char* path) {
 	int saved = errno;
 	struct stat st;
-	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+	if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
 		return true;
 	}
 	errno = saved;
@@ -119,7 +119,7 @@ inline bool existsAsDirAt(int dir_fd, const char* path) {
 inline bool existsAsReg(const char* path) {
 	int saved = errno;
 	struct stat st;
-	if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+	if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
 		return true;
 	}
 	errno = saved;
