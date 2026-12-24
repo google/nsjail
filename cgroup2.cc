@@ -218,7 +218,11 @@ static bool initNsFromParentMem(nsj_t* nsj, pid_t pid) {
 
 	ssize_t swap_max = nsj->njc.cgroup_mem_swap_max();
 	if (nsj->njc.cgroup_mem_memsw_max() > (size_t)0) {
-		swap_max = nsj->njc.cgroup_mem_memsw_max() - mem_max;
+		if (nsj->njc.cgroup_mem_memsw_max() > mem_max) {
+			swap_max = nsj->njc.cgroup_mem_memsw_max() - mem_max;
+		} else {
+			swap_max = 0;
+		}
 	}
 
 	if (!needMemoryController(nsj)) {
