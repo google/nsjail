@@ -19,6 +19,8 @@
 namespace nstun {
 
 constexpr size_t NSTUN_MAX_FLOWS = 1024;
+/* HOST_TO_GUEST peers can't use the last quarter, so they can't block the guest's own flows */
+constexpr size_t NSTUN_MAX_INBOUND_FLOWS = NSTUN_MAX_FLOWS / 4 * 3;
 constexpr size_t NSTUN_MAX_TCP_RX_BUFFERED_BYTES = 64 * 1024 * 1024;
 
 // Removed MemcmpLess in favor of C++20 operator<=>
@@ -195,6 +197,10 @@ struct Context {
 	std::map<IcmpFlowKey6, std::unique_ptr<IcmpFlow>> ipv6_icmp_flows_by_key;
 
 	std::map<int, nstun_rule_t> host_listener_fd_to_rule;
+
+	/* Flows created by HOST_TO_GUEST peers, limited to NSTUN_MAX_INBOUND_FLOWS each */
+	size_t inbound_tcp_flows = 0;
+	size_t inbound_udp_flows = 0;
 
 	~Context();
 };
