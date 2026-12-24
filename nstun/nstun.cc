@@ -92,7 +92,12 @@ static void handle_host_events(Context* ctx, int fd, uint32_t events) {
 	LOG_D("Stale epoll event for fd %d (already closed), skipping", fd);
 }
 
+/* The guest and inbound peers choose how many packets get logged, so bound it */
+static constexpr unsigned NSTUN_LOG_MAX_MSGS = 100;
+static constexpr unsigned NSTUN_LOG_WINDOW_SEC = 10;
+
 static void networkLoop(Context* ctx) {
+	logs::setThreadLogLimit(NSTUN_LOG_MAX_MSGS, NSTUN_LOG_WINDOW_SEC);
 	LOG_D("nstun network loop started on tap_fd=%d", ctx->tap_fd);
 
 	defer {
