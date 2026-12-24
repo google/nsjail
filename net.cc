@@ -395,6 +395,11 @@ static bool spawnPasta(nsj_t* nsj, int pid) {
 
 	if (ppid == 0) {
 		close(sv[0]);
+		sigset_t sset;
+		sigemptyset(&sset);
+		if (sigprocmask(SIG_SETMASK, &sset, NULL) == -1) {
+			PLOG_W("sigprocmask(SIG_SETMASK, empty)");
+		}
 		if (!contain::setupParentDeathSignal(-1, expected_parent)) {
 			const int err = ECANCELED;
 			util::writeToFd(sv[1], &err, sizeof(err));

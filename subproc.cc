@@ -373,8 +373,9 @@ static void seccompViolation(nsj_t* nsj, siginfo_t* si) {
 
 static int reapProc(nsj_t* nsj, pid_t pid, bool should_wait = false) {
 	int status;
+	pid_t ret = TEMP_FAILURE_RETRY(wait4(pid, &status, should_wait ? 0 : WNOHANG, NULL));
 
-	if (wait4(pid, &status, should_wait ? 0 : WNOHANG, NULL) == pid) {
+	if (ret == pid) {
 		if (nsj->njc.use_cgroupv2()) {
 			cgroup2::finishFromParent(nsj, pid);
 		} else {
@@ -411,6 +412,9 @@ static int reapProc(nsj_t* nsj, pid_t pid, bool should_wait = false) {
 			removeProc(nsj, pid);
 			return 128 + WTERMSIG(status);
 		}
+	} else if (should_wait && ret == -1) {
+		PLOG_W("wait4(pid=%d)", pid);
+		removeProc(nsj, pid);
 	}
 	return 0;
 }
@@ -688,10 +692,15 @@ int systemExe(const std::vector<std::string>& args, char** env) {
 
 	if (pid == 0) {
 		close(sv[0]);
+		sigset_t sset;
+		sigemptyset(&sset);
+		if (sigprocmask(SIG_SETMASK, &sset, NULL) == -1) {
+			PLOG_W("sigprocmask(SIG_SETMASK, empty)");
+		}
 		execve(argv[0], (char* const*)argv.data(), (char* const*)env);
 		PLOG_W("execve('%s')", argv[0]);
 		util::writeToFd(sv[1], "A", 1);
-		exit(0);
+		_exit(127);
 	}
 
 	close(sv[1]);
