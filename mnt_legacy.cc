@@ -53,7 +53,7 @@ static bool isDirectory(const char* path) {
 		return true;
 	}
 	struct stat st;
-	return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+	return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
