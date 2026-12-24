@@ -370,18 +370,6 @@ static bool containMakeFdsCOECloseRange(nsj_t* nsj) {
 	return true;
 }
 
-static bool containMakeFdsCOENaive(nsj_t* nsj) {
-	/*
-	 * Don't use getrlimit(RLIMIT_NOFILE) here, as it can return an artifically small value
-	 * (e.g. 32), which could be smaller than a maximum assigned number to file-descriptors
-	 * in this process. Just use some reasonably sane value (e.g. 1024)
-	 */
-	for (unsigned fd = 0; fd < 1024; fd++) {
-		RETURN_ON_FAILURE(containMakeFdCOE(fd, containPassFd(nsj, fd)));
-	}
-	return true;
-}
-
 static bool containMakeFdsCOEProc(nsj_t* nsj) {
 	int dirfd = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 	if (dirfd == -1) {
@@ -438,10 +426,8 @@ static bool containMakeFdsCOE(nsj_t* nsj) {
 	if (containMakeFdsCOEProc(nsj)) {
 		return true;
 	}
-	if (containMakeFdsCOENaive(nsj)) {
-		return true;
-	}
-	LOG_E("Couldn't mark relevant file-descriptors as close-on-exec with any known method");
+	LOG_E("Couldn't mark relevant file-descriptors as close-on-exec with any known method; "
+	      "refusing to execute child");
 	return false;
 }
 
