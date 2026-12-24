@@ -71,6 +71,9 @@ static bool udp_get_dst6(struct msghdr* msg, uint8_t dst[IPV6_ADDR_LEN]) {
 }
 
 static void udp_destroy_flow(Context* ctx, UdpFlow* flow) {
+	if (flow->host_fd_is_listener) {
+		ctx->inbound_udp_flows--;
+	}
 	if (flow->host_fd != -1 && !flow->host_fd_is_listener) {
 		epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, flow->host_fd, nullptr);
 		/* Only remove from flows_by_fd if we registered it there.
@@ -744,6 +747,10 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 					LOG_W("Maximum number of UDP flows reached, dropping");
 					continue;
 				}
+				if (ctx->inbound_udp_flows >= NSTUN_MAX_INBOUND_FLOWS) {
+					LOG_W("Maximum number of inbound UDP flows reached, dropping");
+					continue;
+				}
 				auto flow_ptr = std::make_unique<UdpFlow>();
 				flow = flow_ptr.get();
 				flow->host_fd = listen_fd;
@@ -754,6 +761,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->use_socks5 = false;
 				flow->state = UdpSocks5State::ESTABLISHED;
 				flow->host_fd_is_listener = true;
+				ctx->inbound_udp_flows++;
 				ctx->ipv6_udp_flows_by_key[key6] = std::move(flow_ptr);
 			}
 
@@ -818,6 +826,10 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 					LOG_W("Maximum number of UDP flows reached, dropping");
 					continue;
 				}
+				if (ctx->inbound_udp_flows >= NSTUN_MAX_INBOUND_FLOWS) {
+					LOG_W("Maximum number of inbound UDP flows reached, dropping");
+					continue;
+				}
 				auto flow_ptr = std::make_unique<UdpFlow>();
 				flow = flow_ptr.get();
 				flow->is_ipv6 = false;
@@ -828,6 +840,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->use_socks5 = false;
 				flow->state = UdpSocks5State::ESTABLISHED;
 				flow->host_fd_is_listener = true;
+				ctx->inbound_udp_flows++;
 				ctx->ipv4_udp_flows_by_key[key4] = std::move(flow_ptr);
 			}
 

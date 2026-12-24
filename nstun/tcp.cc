@@ -309,6 +309,9 @@ static void compact_tcp_rx_buffer(Context* ctx, TcpFlow* flow) {
 
 void tcp_destroy_flow(Context* ctx, TcpFlow* flow) {
 	release_tcp_rx_buffer(ctx, flow);
+	if (flow->inbound) {
+		ctx->inbound_tcp_flows--;
+	}
 	if (flow->host_fd != -1) {
 		if (flow->host_fd_in_epoll) {
 			epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, flow->host_fd, nullptr);
@@ -1442,7 +1445,12 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 		close(fd);
 		return;
 	}
-
+	if (ctx->inbound_tcp_flows >= NSTUN_MAX_INBOUND_FLOWS) {
+		LOG_W("Max inbound TCP flows (%zu) reached, dropping inbound connection",
+		    NSTUN_MAX_INBOUND_FLOWS);
+		close(fd);
+		return;
+	}
 
 	/*
 	 * A HOST_TO_GUEST listener is created from a REDIRECT rule, but the
@@ -1544,6 +1552,7 @@ void handle_host_tcp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 	flow->last_active = time(NULL);
 	flow->last_rto_activity = flow->last_active;
 	flow->inbound = true;
+	ctx->inbound_tcp_flows++;
 
 	flow->seq_from_guest = 0;
 	flow->ack_to_guest = 0;

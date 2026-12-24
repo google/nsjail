@@ -55,6 +55,31 @@ int connect_local(const sockaddr_in& addr) {
     return fd;
 }
 
+void guest_connect(nstun::Context* ctx, const sockaddr_in& addr) {
+    nstun::ip4_hdr ip{};
+    ip.saddr = ctx->guest_ip4;
+    ip.daddr = addr.sin_addr.s_addr;
+
+    nstun::tcp_hdr tcp{};
+    tcp.source = htons(40000);
+    tcp.dest = addr.sin_port;
+    nstun::tcp_set_doff(&tcp, sizeof(tcp) / 4);
+    tcp.flags = nstun::NSTUN_TCP_FLAG_SYN;
+    tcp.window = htons(65535);
+
+    nstun::pseudo_hdr4 phdr = {.saddr = ip.saddr,
+        .daddr = ip.daddr,
+        .zero = 0,
+        .protocol = IPPROTO_TCP,
+        .len = htons(sizeof(tcp))};
+    uint32_t sum = nstun::compute_checksum_part(&phdr, sizeof(phdr), 0);
+    sum = nstun::compute_checksum_part(&tcp, sizeof(tcp), sum);
+    tcp.check = nstun::finalize_checksum(sum);
+
+    nstun::handle_tcp4(ctx, &ip,
+        {reinterpret_cast<const uint8_t*>(&tcp), sizeof(tcp)});
+}
+
 }  // namespace
 
 int main() {
@@ -129,7 +154,7 @@ int main() {
 
     // Populate real TCP flows, rather than inserting synthetic
     // objects directly into NSTUN's flow maps.
-    for (size_t i = 0; i < nstun::NSTUN_MAX_FLOWS; ++i) {
+    for (size_t i = 0; i < nstun::NSTUN_MAX_INBOUND_FLOWS; ++i) {
         int client = connect_local(addr);
         if (client < 0) return 2;
 
@@ -162,18 +187,35 @@ int main() {
         ctx.ipv4_tcp_flows_by_key.size();
 
     const bool cap_preserved =
-        initial == nstun::NSTUN_MAX_FLOWS &&
-        final_flows == nstun::NSTUN_MAX_FLOWS &&
-        ctx.flows_by_fd.size() == nstun::NSTUN_MAX_FLOWS;
+        initial == nstun::NSTUN_MAX_INBOUND_FLOWS &&
+        final_flows == nstun::NSTUN_MAX_INBOUND_FLOWS &&
+        ctx.flows_by_fd.size() == nstun::NSTUN_MAX_INBOUND_FLOWS;
 
     const bool no_fd_leak =
         fds_before >= 0 && fds_after == fds_before;
+
+    // A full inbound share must leave room for the guest's own connections.
+    guest_connect(&ctx, addr);
+    const bool guest_flow_created =
+        ctx.ipv4_tcp_flows_by_key.size() == final_flows + 1;
+
+    // Closing an inbound flow must give its slot back.
+    nstun::TcpFlow* inbound = nullptr;
+    for (auto& entry : ctx.ipv4_tcp_flows_by_key) {
+        if (entry.second->inbound) inbound = entry.second.get();
+    }
+    if (!inbound) return 2;
+    nstun::tcp_destroy_flow(&ctx, inbound);
+    const bool slot_released =
+        ctx.inbound_tcp_flows == nstun::NSTUN_MAX_INBOUND_FLOWS - 1;
 
     const bool passed =
         readable_before &&
         !readable_after &&
         cap_preserved &&
-        no_fd_leak;
+        no_fd_leak &&
+        guest_flow_created &&
+        slot_released;
 
     printf("REAL_TCP_FLOWS=%zu\n", initial);
     printf("LISTENER_READY_BEFORE=%s\n",
@@ -184,6 +226,10 @@ int main() {
            cap_preserved ? "true" : "false");
     printf("NO_FD_LEAK=%s\n",
            no_fd_leak ? "true" : "false");
+    printf("GUEST_FLOW_CREATED=%s\n",
+           guest_flow_created ? "true" : "false");
+    printf("INBOUND_SLOT_RELEASED=%s\n",
+           slot_released ? "true" : "false");
     printf("REGRESSION_RESULT=%s\n",
            passed ? "PASS" : "FAIL");
 
