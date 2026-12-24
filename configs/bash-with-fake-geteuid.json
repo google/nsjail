@@ -26,7 +26,7 @@
 		"HOME=/",
 		"PS1=[\\H:\\t:\\s-\\V:\\w]\\$ "
 	],
-	"keepCaps": true,
+	"keepCaps": false,
 	"cap": [
 		"CAP_NET_ADMIN",
 		"CAP_NET_RAW"
@@ -162,6 +162,7 @@
 	"seccompString": [
 		"ERRNO(1337) { geteuid }\t",
 		"ERRNO(1) { ptrace, sched_setaffinity }\t\t",
+		"ERRNO(1) { ioctl { cmd == 0x5412 || cmd == 0x541c } }\t",
 		"KILL_PROCESS { syslog }\t\t",
 		"ERRNO(38) {",
 		"io_uring_setup,",
