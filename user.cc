@@ -272,12 +272,50 @@ bool initNsFromChild(nsj_t* nsj) {
 	/*
 	 * Make sure all capabilities are retained after the subsequent setuid/setgid, as they will
 	 * be needed for privileged operations: mounts, uts change etc.
+	 *
+	 * Preserve all other inherited securebits (such as SECBIT_NOROOT,
+	 * SECBIT_NO_CAP_AMBIENT_RAISE, and their *_LOCKED bits) instead of overwriting the entire
+	 * mask: overwriting strips unlocked launcher hardening policies and fails with EPERM when
+	 * unrelated bits are locked. When SECBIT_KEEP_CAPS is locked, omit toggling it because
+	 * SECBIT_NO_SETUID_FIXUP already prevents the kernel from clearing capabilities across
+	 * setresuid(). Fail closed upfront if SECBIT_NO_SETUID_FIXUP is locked (either off or on)
+	 * so we never mutate credentials when we cannot safely raise and later clear it.
 	 */
-	if (prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS | SECBIT_NO_SETUID_FIXUP, 0UL, 0UL, 0UL) ==
-	    -1) {
-		PLOG_E("prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS | SECBIT_NO_SETUID_FIXUP)");
+	const int cur_secbits = prctl(PR_GET_SECUREBITS, 0UL, 0UL, 0UL, 0UL);
+	if (cur_secbits < 0) {
+		PLOG_E("prctl(PR_GET_SECUREBITS)");
 		return false;
 	}
+	const unsigned long orig_secbits = static_cast<unsigned long>(cur_secbits);
+	if ((orig_secbits & SECBIT_NO_SETUID_FIXUP_LOCKED) != 0UL) {
+		LOG_E("Inherited securebits (%#lx) lock SECBIT_NO_SETUID_FIXUP; cannot safely "
+		      "toggle and clear it around credential setup",
+		    orig_secbits);
+		return false;
+	}
+	unsigned long temp_secbits = orig_secbits | SECBIT_NO_SETUID_FIXUP;
+	if ((orig_secbits & SECBIT_KEEP_CAPS_LOCKED) == 0UL) {
+		temp_secbits |= SECBIT_KEEP_CAPS;
+	}
+	unsigned long final_secbits =
+	    orig_secbits & ~static_cast<unsigned long>(SECBIT_NO_SETUID_FIXUP);
+	if ((orig_secbits & SECBIT_KEEP_CAPS_LOCKED) == 0UL) {
+		final_secbits &= ~static_cast<unsigned long>(SECBIT_KEEP_CAPS);
+	}
+
+	if (temp_secbits != orig_secbits &&
+	    prctl(PR_SET_SECUREBITS, temp_secbits, 0UL, 0UL, 0UL) == -1) {
+		PLOG_E("prctl(PR_SET_SECUREBITS, %#lx)", temp_secbits);
+		return false;
+	}
+	bool secbits_restored = false;
+	defer {
+		if (!secbits_restored && temp_secbits != orig_secbits) {
+			const int saved_errno = errno;
+			(void)prctl(PR_SET_SECUREBITS, orig_secbits, 0UL, 0UL, 0UL);
+			errno = saved_errno;
+		}
+	};
 
 	/*
 	 * Best effort because of /proc/self/setgroups. We deny
@@ -320,14 +358,15 @@ bool initNsFromChild(nsj_t* nsj) {
 	}
 
 	/*
-	 * Disable securebits again to avoid spawned programs
-	 * unexpectedly retaining capabilities after a UID/GID
-	 * change.
+	 * Clear the temporary capability-retention securebits again to avoid spawned programs
+	 * unexpectedly retaining capabilities after a UID/GID change, while preserving all other
+	 * inherited securebits.
 	 */
-	if (prctl(PR_SET_SECUREBITS, 0UL, 0UL, 0UL, 0UL) == -1) {
-		PLOG_E("prctl(PR_SET_SECUREBITS, 0)");
+	if (prctl(PR_SET_SECUREBITS, final_secbits, 0UL, 0UL, 0UL) == -1) {
+		PLOG_E("prctl(PR_SET_SECUREBITS, %#lx)", final_secbits);
 		return false;
 	}
+	secbits_restored = true;
 
 	return true;
 }
