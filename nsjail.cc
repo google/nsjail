@@ -52,18 +52,55 @@
 
 namespace nsjail {
 
-static __thread std::atomic<int> sigFatal(0);
-static __thread std::atomic<bool> showProc(false);
+static std::atomic<int> sigFatal(0);
+static std::atomic<bool> showProc(false);
+static_assert(std::atomic<int>::is_always_lock_free,
+    "sigFatal must be lock-free for async-signal-safe access");
+static_assert(std::atomic<bool>::is_always_lock_free,
+    "showProc must be lock-free for async-signal-safe access");
 
-static void sigHandler(int sig) {
+static sigset_t supSigMask;
+static sigset_t waitSigMask;
+
+static bool isAsyncSupervisorSig(int sig) {
+	return sig != SIGPIPE && sig != SIGTTIN && sig != SIGTTOU;
+}
+
+static void recordSignal(int sig) {
 	if (sig == SIGALRM || sig == SIGCHLD || sig == SIGPIPE) {
 		return;
 	}
 	if (sig == SIGUSR1 || sig == SIGQUIT) {
-		showProc = true;
+		showProc.store(true, std::memory_order_relaxed);
 		return;
 	}
-	sigFatal = sig;
+	sigFatal.store(sig, std::memory_order_relaxed);
+}
+
+static void sigHandler(int sig) {
+	recordSignal(sig);
+}
+
+/*
+ * Consume any supervisor signals queued while supSigMask is blocked.
+ * Returns true if at least one signal was dequeued.
+ */
+static bool drainPendingSignals(void) {
+	bool got_signal = false;
+	const struct timespec zero = {.tv_sec = 0, .tv_nsec = 0};
+	for (;;) {
+		int sig = sigtimedwait(&supSigMask, nullptr, &zero);
+		if (sig > 0) {
+			recordSignal(sig);
+			got_signal = true;
+			continue;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		break;
+	}
+	return got_signal;
 }
 
 static bool setSigHandler(int sig) {
@@ -89,6 +126,33 @@ static bool setSigHandler(int sig) {
 }
 
 static bool setSigHandlers(void) {
+	/*
+	 * Block async supervisor signals on the main thread before any background
+	 * worker threads (nstun, unotify) are spawned so every worker inherits the
+	 * blocked mask. Only the main thread atomically unblocks them inside
+	 * sigsuspend()/ppoll(), guaranteeing deterministic delivery and preventing
+	 * worker threads from stealing SIGTERM/SIGINT/SIGALRM/SIGCHLD.
+	 */
+	sigemptyset(&supSigMask);
+	for (const auto& i : nssigs) {
+		if (isAsyncSupervisorSig(i)) {
+			sigaddset(&supSigMask, i);
+		}
+	}
+	sigset_t orig_mask;
+	int err = pthread_sigmask(SIG_BLOCK, &supSigMask, &orig_mask);
+	if (err != 0) {
+		errno = err;
+		PLOG_E("pthread_sigmask(SIG_BLOCK)");
+		return false;
+	}
+	waitSigMask = orig_mask;
+	for (const auto& i : nssigs) {
+		if (isAsyncSupervisorSig(i)) {
+			sigdelset(&waitSigMask, i);
+		}
+	}
+
 	for (const auto& i : nssigs) {
 		if (!setSigHandler(i)) {
 			return false;
@@ -170,9 +234,17 @@ static bool pipeTraffic(nsj_t* nsj, int listenfd) {
 	    .revents = 0,
 	});
 	LOG_D("Waiting for fd activity");
-	while (poll(fds.data(), fds.size(), -1) > 0) {
-		if (sigFatal > 0 || showProc) {
-			return false;
+	for (;;) {
+		if (drainPendingSignals() || sigFatal.load(std::memory_order_relaxed) > 0 ||
+		    showProc.load(std::memory_order_relaxed)) {
+			break;
+		}
+		if (ppoll(fds.data(), fds.size(), nullptr, &waitSigMask) <= 0) {
+			break;
+		}
+		if (drainPendingSignals() || sigFatal.load(std::memory_order_relaxed) > 0 ||
+		    showProc.load(std::memory_order_relaxed)) {
+			break;
 		}
 		if (fds.back().revents != 0) {
 			LOG_D("New connection ready");
@@ -248,15 +320,15 @@ static int listenMode(nsj_t* nsj) {
 		return EXIT_FAILURE;
 	}
 	for (;;) {
-		if (sigFatal > 0) {
-			subproc::killAndReapAll(
-			    nsj, nsj->njc.forward_signals() ? sigFatal.load() : SIGKILL);
-			logs::logStop(sigFatal);
+		drainPendingSignals();
+		int fatal = sigFatal.load(std::memory_order_relaxed);
+		if (fatal > 0) {
+			subproc::killAndReapAll(nsj, nsj->njc.forward_signals() ? fatal : SIGKILL);
+			logs::logStop(fatal);
 			close(listenfd);
 			return EXIT_SUCCESS;
 		}
-		if (showProc) {
-			showProc = false;
+		if (showProc.exchange(false, std::memory_order_relaxed)) {
 			subproc::displayProc(nsj);
 		}
 		if (pipeTraffic(nsj, listenfd)) {
@@ -302,30 +374,42 @@ static int listenMode(nsj_t* nsj) {
 
 static int standaloneMode(nsj_t* nsj) {
 	for (;;) {
+		drainPendingSignals();
+		int pre_fatal = sigFatal.load(std::memory_order_relaxed);
+		if (pre_fatal > 0) {
+			logs::logStop(pre_fatal);
+			return (128 + pre_fatal);
+		}
 		if (subproc::runChild(
 			nsj, /* netfd= */ -1, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO) == -1) {
 			LOG_E("Couldn't launch the child process");
 			return 0xff;
 		}
 		for (;;) {
+			drainPendingSignals();
 			int child_status = subproc::reapProc(nsj);
 			if (subproc::countProc(nsj) == 0) {
 				if (nsj->njc.mode() == nsjail::Mode::ONCE) {
 					return child_status;
 				}
+				int post_fatal = sigFatal.load(std::memory_order_relaxed);
+				if (post_fatal > 0) {
+					logs::logStop(post_fatal);
+					return (128 + post_fatal);
+				}
 				break;
 			}
-			if (showProc) {
-				showProc = false;
+			if (showProc.exchange(false, std::memory_order_relaxed)) {
 				subproc::displayProc(nsj);
 			}
-			if (sigFatal > 0) {
+			int fatal = sigFatal.load(std::memory_order_relaxed);
+			if (fatal > 0) {
 				subproc::killAndReapAll(
-				    nsj, nsj->njc.forward_signals() ? sigFatal.load() : SIGKILL);
-				logs::logStop(sigFatal);
-				return (128 + sigFatal);
+				    nsj, nsj->njc.forward_signals() ? fatal : SIGKILL);
+				logs::logStop(fatal);
+				return (128 + fatal);
 			}
-			pause();
+			sigsuspend(&waitSigMask);
 		}
 	}
 	// not reached
