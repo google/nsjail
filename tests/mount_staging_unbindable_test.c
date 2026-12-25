@@ -103,13 +103,55 @@ int main(void) {
 	int still_leaked = marker_visible(marker_b);
 	umount2(clone_b, MNT_DETACH);
 
+	/* C: dynamic-content tmpfs scoped to mount + immediate detach. The bound
+	 * file retains its content after unlink and MNT_DETACH, and a later
+	 * recursive bind of the ancestor (base) does not carry tmpdir along. */
+	char dyn_dir[512], dyn_src[600], dyn_dst[600], clone_c[512], dyn_leaked[650];
+	snprintf(dyn_dir, sizeof(dyn_dir), "%s/dyn_tmp", base);
+	snprintf(dyn_src, sizeof(dyn_src), "%s/dynamic.1", dyn_dir);
+	snprintf(dyn_dst, sizeof(dyn_dst), "%s/bound_file", base);
+	snprintf(clone_c, sizeof(clone_c), "%s/clone_c", base);
+	snprintf(dyn_leaked, sizeof(dyn_leaked), "%s/dyn_tmp/marker", clone_c);
+	char dyn_marker[600];
+	snprintf(dyn_marker, sizeof(dyn_marker), "%s/marker", dyn_dir);
+
+	if (make_dir(dyn_dir) != 0) { perror("mkdir(dyn_dir)"); return 1; }
+	if (mount(NULL, dyn_dir, "tmpfs", 0, "size=1048576") != 0) {
+		perror("mount(dyn_dir, tmpfs)");
+		return 1;
+	}
+	if (write_marker(dyn_src) != 0) { perror("write dyn_src"); return 1; }
+	if (write_marker(dyn_marker) != 0) { perror("write dyn_marker"); return 1; }
+	if (write_marker(dyn_dst) != 0) { perror("write dyn_dst"); return 1; }
+	if (mount(dyn_src, dyn_dst, NULL, MS_BIND | MS_REC | MS_PRIVATE, NULL) != 0) {
+		perror("mount(dyn_src -> dyn_dst, MS_BIND)");
+		return 1;
+	}
+	unlink(dyn_src);
+	if (umount2(dyn_dir, MNT_DETACH) != 0) {
+		perror("umount2(dyn_dir, MNT_DETACH)");
+		return 1;
+	}
+	int dyn_preserved = marker_visible(dyn_dst);
+	if (make_dir(clone_c) != 0) { perror("mkdir(clone_c)"); return 1; }
+	if (mount(base, clone_c, NULL, MS_BIND | MS_REC, NULL) != 0) {
+		perror("mount(base -> clone_c, MS_BIND|MS_REC)");
+		return 1;
+	}
+	int dyn_leaked_after_detach = marker_visible(dyn_leaked);
+	umount2(clone_c, MNT_DETACH);
+	umount2(dyn_dst, MNT_DETACH);
+
 	printf("before fix: ancestor bind %s the staging tmpfs's contents\n",
 	    leaked ? "carried along" : "did NOT carry along");
 	printf("after  fix: ancestor bind %s the staging tmpfs's contents\n",
 	    still_leaked ? "carried along" : "did NOT carry along");
+	printf("dyn detach: bound file %s, ancestor bind %s dyn_tmp\n",
+	    dyn_preserved ? "preserved" : "LOST",
+	    dyn_leaked_after_detach ? "carried along" : "did NOT carry along");
 
-	int ok = leaked && !still_leaked;
-	printf("%s\n", ok ? "PASS: MS_UNBINDABLE prevents the staging-mount leak"
+	int ok = leaked && !still_leaked && dyn_preserved && !dyn_leaked_after_detach;
+	printf("%s\n", ok ? "PASS: MS_UNBINDABLE and detached tmpdir prevent staging-mount leaks"
 			  : "FAIL: staging-mount leak not reproduced/fixed as expected");
 	return ok ? 0 : 1;
 }

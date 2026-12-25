@@ -181,10 +181,34 @@ static bool mountSymlink(
 	return true;
 }
 
-static bool mountWithDynamicContent(mount_t* mpt, const std::string& mount_dst,
-    const std::string& dstpath, const std::string& tmpdir) {
+static bool mountWithDynamicContent(
+    nsj_t* nsj, mount_t* mpt, const std::string& mount_dst, const std::string& dstpath) {
+	/*
+	 * Mount and immediately detach the dynamic-content staging tmpfs per mount
+	 * rather than keeping it mounted for the entire buildMountTree() loop.
+	 * Unlike destdir, this tmpfs cannot be marked MS_UNBINDABLE because
+	 * mount(MS_BIND) from an unbindable mount fails with EINVAL; scoping its
+	 * lifetime to this call prevents a recursive bind of an ancestor directory
+	 * (such as /tmp) from cloning it into the jail.
+	 */
+	auto tmpdir = mnt::findWorkDir(nsj, "tmp");
+	if (!tmpdir) {
+		return false;
+	}
+	const size_t tmpfsSize = 16 * 1024 * 1024;
+	if (mount(nullptr, tmpdir->c_str(), "tmpfs", 0,
+		("size=" + std::to_string(tmpfsSize)).c_str()) == -1) {
+		PLOG_W("mount('%s', tmpfs)", tmpdir->c_str());
+		return false;
+	}
+	defer {
+		if (umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
+			PLOG_W("umount2('%s', MNT_DETACH)", tmpdir->c_str());
+		}
+	};
+
 	static uint64_t counter = 0;
-	std::string srcpath = tmpdir + "/dynamic." + std::to_string(++counter);
+	std::string srcpath = *tmpdir + "/dynamic." + std::to_string(++counter);
 	defer {
 		unlink(srcpath.c_str());
 	};
@@ -362,7 +386,7 @@ static RestrictSubtreeResult restrictSubtreeWithSetattr(
 }
 #endif
 
-static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpdir) {
+static bool mountSinglePoint(nsj_t* nsj, mount_t* mpt, const char* newroot) {
 	LOG_D("Mounting (legacy): %s", mnt::describeMountPt(*mpt->mpt).c_str());
 
 	/* The anchored source handle is only needed while this mount is set up. */
@@ -472,7 +496,7 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 	}
 
 	if (!mpt->mpt->src_content().empty()) {
-		return mountWithDynamicContent(mpt, mount_dst, dstpath, tmpdir);
+		return mountWithDynamicContent(nsj, mpt, mount_dst, dstpath);
 	}
 
 	if (tryMountRW(mpt, srcpath.c_str(), mount_dst.c_str()) == -1) {
@@ -725,17 +749,6 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		return nullptr;
 	}
 
-	auto tmpdir = mnt::findWorkDir(nsj, "tmp");
-	if (!tmpdir) {
-		return nullptr;
-	}
-
-	if (mount(nullptr, tmpdir->c_str(), "tmpfs", 0,
-		("size=" + std::to_string(tmpfsSize)).c_str()) == -1) {
-		PLOG_E("mount('%s', tmpfs)", tmpdir->c_str());
-		return nullptr;
-	}
-
 	for (const auto& proto : nsj->njc.mount()) {
 		mount_t mpt;
 		if (!prepareMountPoint(proto, &mpt)) {
@@ -747,7 +760,7 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 			continue;
 		}
 
-		if (!mountSinglePoint(&mpt, destdir->c_str(), tmpdir->c_str())) {
+		if (!mountSinglePoint(nsj, &mpt, destdir->c_str())) {
 			if (mpt.mpt->mandatory()) {
 				LOG_E("Failed to mount mandatory point: %s", QC(mpt.dst));
 				return nullptr;
@@ -767,11 +780,6 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 			    mnt::flagsToStr(flags).c_str());
 			return nullptr;
 		}
-	}
-
-	if (umount2(tmpdir->c_str(), MNT_DETACH) == -1) {
-		PLOG_E("umount2('%s', MNT_DETACH)", tmpdir->c_str());
-		return nullptr;
 	}
 
 	return destdir;
