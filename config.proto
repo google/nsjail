@@ -97,6 +97,11 @@ message NsJailConfig {
 	optional uint32 max_conns = 9 [default = 0];
 	/* For mode=LISTEN, maximum number of connections from a single IP */
 	optional uint32 max_conns_per_ip = 10 [default = 0];
+	/*
+	 * IPv6 prefix length (1-128) identifying a single client for max_conns_per_ip.
+	 * 128 counts every IPv6 address separately (e.g. for clients behind NAT64)
+	 */
+	optional uint32 max_conns_per_ip_ipv6_prefix = 104 [default = 64];
 
 	/* Wall-time time limit for commands */
 	optional uint32 time_limit = 11 [default = 600];
