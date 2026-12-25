@@ -67,6 +67,9 @@ Maximum number of connections across all IPs (only in [MODE_LISTEN_TCP]), (defau
 \fB\-\-max_conns_per_ip\fR|\fB\-i\fR VALUE
 Maximum number of connections per one IP (only in [MODE_LISTEN_TCP]), (default: 0 (unlimited))
 .TP
+\fB\-\-max_conns_per_ip_ipv6_prefix\fR VALUE
+IPv6 prefix length (1-128) which identifies a single client for \-\-max_conns_per_ip (only in [MODE_LISTEN_TCP]), (default: 64)
+.TP
 \fB\-\-log\fR|\fB\-l\fR VALUE
 Log file (default: use log_fd)
 .TP

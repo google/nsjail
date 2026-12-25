@@ -31,6 +31,7 @@
 
 namespace net {
 
+bool isSameClient(const struct in6_addr& a, const struct in6_addr& b, unsigned ipv6_prefix);
 bool limitConns(nsj_t* nsjconf, int connsock);
 int getRecvSocket(const nsj_t* nsj);
 int acceptConn(int listenfd);
