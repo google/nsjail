@@ -170,14 +170,13 @@ static bool pipeTraffic(nsj_t* nsj, int listenfd) {
 	    .revents = 0,
 	});
 	LOG_D("Waiting for fd activity");
+	bool new_conn = false;
 	while (poll(fds.data(), fds.size(), -1) > 0) {
 		if (sigFatal > 0 || showProc) {
 			return false;
 		}
-		if (fds.back().revents != 0) {
-			LOG_D("New connection ready");
-			return true;
-		}
+		/* Service established connections before reporting a pending one */
+		new_conn = (fds.back().revents != 0);
 		bool cleanup = false;
 		for (size_t i = 0; i < fds.size() - 1; ++i) {
 			if (fds[i].revents & POLLIN) {
@@ -233,13 +232,13 @@ static bool pipeTraffic(nsj_t* nsj, int listenfd) {
 				nsj->pipes[pipe_no] = {};
 			}
 		}
-		if (cleanup) {
+		if (cleanup || new_conn) {
 			break;
 		}
 	}
 	nsj->pipes.erase(
 	    std::remove(nsj->pipes.begin(), nsj->pipes.end(), pipemap_t{}), nsj->pipes.end());
-	return false;
+	return new_conn;
 }
 
 static int listenMode(nsj_t* nsj) {
