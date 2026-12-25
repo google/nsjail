@@ -525,6 +525,25 @@ static bool isSocket(int fd) {
 	return true;
 }
 
+/*
+ * Whether two remote addresses count as one client for max_conns_per_ip. IPv6 hosts normally
+ * control (at least) a whole /64, so native IPv6 addresses are compared by prefix. IPv4-mapped
+ * addresses all share ::/64 and link-local ones all share fe80::/64, so both are compared whole.
+ */
+bool isSameClient(const struct in6_addr& a, const struct in6_addr& b, unsigned ipv6_prefix) {
+	if (ipv6_prefix >= 128 || IN6_IS_ADDR_V4MAPPED(&a) || IN6_IS_ADDR_V4MAPPED(&b) ||
+	    IN6_IS_ADDR_LINKLOCAL(&a) || IN6_IS_ADDR_LINKLOCAL(&b)) {
+		return IN6_ARE_ADDR_EQUAL(&a, &b);
+	}
+
+	const unsigned bytes = ipv6_prefix / 8;
+	const unsigned bits = ipv6_prefix % 8;
+	if (memcmp(a.s6_addr, b.s6_addr, bytes) != 0) {
+		return false;
+	}
+	return bits == 0 || ((a.s6_addr[bytes] ^ b.s6_addr[bytes]) >> (8 - bits)) == 0;
+}
+
 bool limitConns(nsj_t* nsj, int connsock) {
 	/* 0 means 'unlimited' */
 	if (nsj->njc.max_conns() != 0 && nsj->pids.size() >= nsj->njc.max_conns()) {
@@ -542,8 +561,8 @@ bool limitConns(nsj_t* nsj, int connsock) {
 
 	unsigned cnt = 0;
 	for (const auto& pid : nsj->pids) {
-		if (memcmp(addr.sin6_addr.s6_addr, pid.second.remote_addr.sin6_addr.s6_addr,
-			sizeof(pid.second.remote_addr.sin6_addr.s6_addr)) == 0) {
+		if (isSameClient(addr.sin6_addr, pid.second.remote_addr.sin6_addr,
+			nsj->njc.max_conns_per_ip_ipv6_prefix())) {
 			cnt++;
 		}
 	}

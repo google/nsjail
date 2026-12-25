@@ -92,6 +92,7 @@ static const struct custom_option custom_opts[] = {
     { { "bindhost", required_argument, nullptr, 0x604 }, "IP address to bind the port to (only in [MODE_LISTEN_TCP]), (default: '::')" },
     { { "max_conns", required_argument, nullptr, 0x608 }, "Maximum number of connections across all IPs (only in [MODE_LISTEN_TCP]), (default: 0 (unlimited))" },
     { { "max_conns_per_ip", required_argument, nullptr, 'i' }, "Maximum number of connections per one IP (only in [MODE_LISTEN_TCP]), (default: 0 (unlimited))" },
+    { { "max_conns_per_ip_ipv6_prefix", required_argument, nullptr, 0x60A }, "IPv6 prefix length (1-128) which identifies a single client for --max_conns_per_ip (only in [MODE_LISTEN_TCP]), (default: 64)" },
     { { "log", required_argument, nullptr, 'l' }, "Log file (default: use log_fd)" },
     { { "log_fd", required_argument, nullptr, 'L' }, "Log FD (default: 2)" },
     { { "log_stderr_level", required_argument, nullptr, 0x0610 }, "Also write messages at or above this level to stderr: debug|info|warning|error|fatal. Can be lower or higher than the main log level. No effect when the log already goes to stderr, or in daemon mode (default: unset)" },
@@ -688,6 +689,13 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 			}
 			nsj->njc.set_max_conns_per_ip(value);
 		} break;
+		case 0x60A: {
+			uint32_t value = 0;
+			if (!parseUnsignedOption("max_conns_per_ip_ipv6_prefix", optarg, &value)) {
+				return nullptr;
+			}
+			nsj->njc.set_max_conns_per_ip_ipv6_prefix(value);
+		} break;
 		case 'l':
 			logs::logFile(optarg, STDERR_FILENO);
 			break;
@@ -1204,6 +1212,13 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 	if (nsj->njc.memory_deny_write_execute() && nsj->njc.persona_read_implies_exec()) {
 		LOG_E("--memory_deny_write_execute cannot be combined with "
 		      "--persona_read_implies_exec");
+		return nullptr;
+	}
+
+	if (nsj->njc.max_conns_per_ip_ipv6_prefix() < 1 ||
+	    nsj->njc.max_conns_per_ip_ipv6_prefix() > 128) {
+		LOG_E("max_conns_per_ip_ipv6_prefix must be between 1 and 128, got %u",
+		    nsj->njc.max_conns_per_ip_ipv6_prefix());
 		return nullptr;
 	}
 
