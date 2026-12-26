@@ -499,22 +499,26 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	};
 
 	if (!proto.prefix_src_env().empty()) {
-		if (const char* env = getenv(proto.prefix_src_env().c_str())) {
-			mpt.src = env;
-		} else {
-			LOG_W("Environment variable not set: %s", QC(proto.prefix_src_env()));
+		const char* env = getenv(proto.prefix_src_env().c_str());
+		/* An empty value leaves only the suffix: "" + "" names the jail root. */
+		if (env == nullptr || env[0] == '\0') {
+			LOG_W("Environment variable not set or empty: %s",
+			    QC(proto.prefix_src_env()));
 			return false;
 		}
+		mpt.src = env;
 	}
 	mpt.src += proto.src();
 
 	if (!proto.prefix_dst_env().empty()) {
-		if (const char* env = getenv(proto.prefix_dst_env().c_str())) {
-			mpt.dst = env;
-		} else {
-			LOG_W("Environment variable not set: %s", QC(proto.prefix_dst_env()));
+		const char* env = getenv(proto.prefix_dst_env().c_str());
+		/* An empty value leaves only the suffix: "" + "" names the jail root. */
+		if (env == nullptr || env[0] == '\0') {
+			LOG_W("Environment variable not set or empty: %s",
+			    QC(proto.prefix_dst_env()));
 			return false;
 		}
+		mpt.dst = env;
 	}
 	mpt.dst += proto.dst();
 

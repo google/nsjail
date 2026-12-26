@@ -162,5 +162,30 @@ for mode in $modes; do
         exit 1
     fi
 
+    # 5. A set-but-empty prefix variable is treated like an unset one: with
+    #    dst "" it would otherwise name the jail root itself.
+    printf 'mode: ONCE\nmount { prefix_dst_env: "NSJAIL_TEST_EMPTY_DST" dst: "" fstype: "tmpfs" rw: true mandatory: true }\n%s\n' \
+        "$common_mounts" > "$T/dst_empty_mandatory.cfg"
+    printf 'mode: ONCE\nmount { prefix_dst_env: "NSJAIL_TEST_EMPTY_DST" dst: "" fstype: "tmpfs" rw: true mandatory: false }\n%s\n' \
+        "$common_mounts" > "$T/dst_empty_optional.cfg"
+    printf 'mode: ONCE\nmount { prefix_src_env: "NSJAIL_TEST_EMPTY_SRC" src: "/usr" dst: "/sub" is_bind: true mandatory: true }\n%s\n' \
+        "$common_mounts" > "$T/src_empty_mandatory.cfg"
+    for cfg in dst_empty_mandatory src_empty_mandatory; do
+        if NSJAIL_TEST_EMPTY_DST="" NSJAIL_TEST_EMPTY_SRC="" \
+            "$nsjail_bin" --experimental_mnt="$mode" -q \
+            --user 99999 --group 99999 --disable_proc \
+            --config "$T/$cfg.cfg" -- /bin/true 2>/dev/null; then
+            echo "FAIL($mode): $cfg unexpectedly succeeded with an empty env var" >&2
+            exit 1
+        fi
+    done
+    NSJAIL_TEST_EMPTY_DST="" "$nsjail_bin" --experimental_mnt="$mode" -q \
+        --user 99999 --group 99999 --disable_proc \
+        --config "$T/dst_empty_optional.cfg" -- \
+        /bin/sh -c 'if touch /probe 2>/dev/null; then exit 1; fi; test ! -e /probe' || {
+        echo "FAIL($mode): dst_empty_optional overmounted / or made root writable" >&2
+        exit 1
+    }
+
     echo "PASS: mnt_prefix_env_test ($mode)"
 done
