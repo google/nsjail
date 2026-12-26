@@ -1441,6 +1441,35 @@ static void test_guest_fin_stays_a_fin() {
 	close(peer_fd);
 }
 
+/* Keepalive probes and a SYN that meets an open flow are answered with the current ACK. Ordinary
+ * ACKs are not, or the two sides would never stop. */
+static void test_segments_outside_the_window_are_acked() {
+	TcpFixture f;
+	const struct {
+		uint32_t seq;
+		uint32_t ack;
+		uint8_t flags;
+		size_t answers;
+	} cases[] = {
+	    {4999, 1000, NSTUN_TCP_FLAG_ACK, 1}, /* keepalive probe */
+	    {77777, 0, NSTUN_TCP_FLAG_SYN, 1},	 /* new connection, same ports */
+	    {5000, 0, NSTUN_TCP_FLAG_SYN, 1},
+	    {5000, 1000, NSTUN_TCP_FLAG_ACK, 0}, /* next in order */
+	};
+	for (const auto& c : cases) {
+		inject_guest_tcp4(&f.ctx, f.key4, c.seq, c.ack, c.flags, 65535);
+		auto frames = drain_tap_frames(f.tap_fds[1]);
+		CHECK(frames.size() == c.answers);
+		for (const auto& frame : frames) {
+			CHECK(frame.flags == NSTUN_TCP_FLAG_ACK);
+			CHECK(frame.seq == 1000U);
+			CHECK(frame.ack == 5000U);
+			CHECK(frame.payload.empty());
+		}
+		CHECK(f.ctx.ipv4_tcp_flows_by_key.size() == 1U);
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1465,5 +1494,6 @@ int main() {
 	test_simultaneous_close_tap_eagain_preserves_guest_fin_ack();
 	test_guest_rst_resets_the_host_side();
 	test_guest_fin_stays_a_fin();
+	test_segments_outside_the_window_are_acked();
 	return 0;
 }

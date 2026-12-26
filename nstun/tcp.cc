@@ -825,6 +825,18 @@ static void tcp_process_data(Context* ctx, TcpFlow* flow, const tcp_hdr* tcp,
 			return;
 		}
 
+		/* RFC 9293, 3.10.7.4: a SYN on an open connection, or a segment from before the
+		 * window, is answered with an ACK. The guest waits for it when it probes an idle
+		 * connection (keepalive: no data, one below the next sequence number), and when a
+		 * new connection of its own meets a flow that nstun still holds. */
+		if (flow->syn_acked &&
+		    ((tcp->flags & NSTUN_TCP_FLAG_SYN) ||
+			(data_len == 0 && !(tcp->flags & NSTUN_TCP_FLAG_FIN) &&
+			    static_cast<int32_t>(seq - flow->ack_to_guest) < 0))) {
+			tcp_send_packet(ctx, flow, NSTUN_TCP_FLAG_ACK);
+			return;
+		}
+
 		if (data_len > 0 && !flow->guest_eof &&
 		    (flow->syn_acked ||
 			((tcp->flags & NSTUN_TCP_FLAG_ACK) && ack == flow->max_seq_to_guest))) {
