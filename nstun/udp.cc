@@ -580,7 +580,6 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 
 static void handle_host_udp(Context* ctx, UdpFlow* flow) {
 	int fd = flow->host_fd;
-	flow->last_active = time(NULL);
 
 	constexpr int VLEN = 64;
 	struct mmsghdr msgs[VLEN];
@@ -635,6 +634,8 @@ static void handle_host_udp(Context* ctx, UdpFlow* flow) {
 			data_len = unwrapped.size();
 		}
 
+		/* Only the peer keeps the flow open, not anybody who finds the port */
+		flow->last_active = time(NULL);
 		udp_push_to_guest(ctx, flow, data_ptr, data_len, src_addr_storage);
 	}
 }
