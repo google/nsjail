@@ -32,7 +32,7 @@ static constexpr size_t UDP_QUEUE_PACKET_MAX = 1500; /* Typ. Ethernet MTU: cap q
 static constexpr time_t UDP_TIMEOUT_ESTABLISHED = 60;
 static constexpr time_t UDP_TIMEOUT_CONNECTING = 5; /* SOCKS5 TCP setup */
 
-static bool udp_get_dst4(struct msghdr* msg, uint32_t* dst) {
+static bool udp_get_dst4(struct msghdr* msg, uint32_t* dst, struct in_addr* local) {
 	if (msg->msg_flags & MSG_CTRUNC) {
 		return false;
 	}
@@ -44,6 +44,7 @@ static bool udp_get_dst4(struct msghdr* msg, uint32_t* dst) {
 			const auto* pktinfo =
 			    reinterpret_cast<const struct in_pktinfo*>(CMSG_DATA(cmsg));
 			*dst = pktinfo->ipi_addr.s_addr;
+			*local = pktinfo->ipi_spec_dst; /* Differs from *dst for a broadcast */
 			return true;
 		}
 	}
@@ -68,6 +69,47 @@ static bool udp_get_dst6(struct msghdr* msg, uint8_t dst[IPV6_ADDR_LEN]) {
 	}
 
 	return false;
+}
+
+/*
+ * A HOST_TO_GUEST listener can be bound to a wildcard address. Without IP_PKTINFO the kernel then
+ * picks the source address of a reply from the route, which on a host with several addresses need
+ * not be the one the client wrote to.
+ */
+static void udp_send_to_host(const UdpFlow* flow, const uint8_t* data, size_t len,
+    const struct sockaddr* dest, socklen_t dest_len) {
+	struct iovec iov = {.iov_base = const_cast<uint8_t*>(data), .iov_len = len};
+	alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(sizeof(struct in6_pktinfo))] = {};
+	struct msghdr msg = {};
+	msg.msg_name = const_cast<struct sockaddr*>(dest);
+	msg.msg_namelen = dest_len;
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+
+	if (flow->host_fd_is_listener) {
+		const struct in_pktinfo info4 = {
+		    .ipi_ifindex = 0, .ipi_spec_dst = flow->local_ip4, .ipi_addr = {}};
+		const struct in6_pktinfo info6 = {.ipi6_addr = flow->local_ip6, .ipi6_ifindex = 0};
+		const size_t info_len = flow->is_ipv6 ? sizeof(info6) : sizeof(info4);
+		msg.msg_control = control;
+		msg.msg_controllen = CMSG_SPACE(info_len);
+		struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+		cmsg->cmsg_level = flow->is_ipv6 ? IPPROTO_IPV6 : IPPROTO_IP;
+		cmsg->cmsg_type = flow->is_ipv6 ? IPV6_PKTINFO : IP_PKTINFO;
+		cmsg->cmsg_len = CMSG_LEN(info_len);
+		memcpy(CMSG_DATA(cmsg), flow->is_ipv6 ? static_cast<const void*>(&info6) : &info4,
+		    info_len);
+	}
+
+	ssize_t sent = TEMP_FAILURE_RETRY(sendmsg(flow->host_fd, &msg, MSG_NOSIGNAL));
+	if (sent == -1 && errno == EINVAL && msg.msg_controllen > 0) {
+		/* Not every address can be a source (e.g. multicast): let the kernel pick one */
+		msg.msg_controllen = 0;
+		sent = TEMP_FAILURE_RETRY(sendmsg(flow->host_fd, &msg, MSG_NOSIGNAL));
+	}
+	if (sent == -1) {
+		PLOG_D("sendmsg(fd=%d) UDP", flow->host_fd);
+	}
 }
 
 static void udp_destroy_flow(Context* ctx, UdpFlow* flow) {
@@ -573,8 +615,8 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 			dest_addr.sin_addr.s_addr = ip->daddr;
 			dest_addr.sin_port = htons(dest_port);
 		}
-		sendto(flow->host_fd, data, data_len, MSG_NOSIGNAL, (struct sockaddr*)&dest_addr,
-		    sizeof(dest_addr));
+		udp_send_to_host(
+		    flow, data, data_len, (struct sockaddr*)&dest_addr, sizeof(dest_addr));
 	}
 }
 
@@ -757,6 +799,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->host_fd_is_listener = true;
 				ctx->ipv6_udp_flows_by_key[key6] = std::move(flow_ptr);
 			}
+			flow->local_ip6 = server6.sin6_addr;
 
 			udp_send_packet6(ctx, key6.daddr6, key6.saddr6, key6.dport, key6.sport,
 			    data_ptr, data_len);
@@ -772,7 +815,8 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			}
 
 			uint32_t packet_dst4 = 0;
-			if (!udp_get_dst4(&msgs[i].msg_hdr, &packet_dst4)) {
+			struct in_addr local_ip4 = {};
+			if (!udp_get_dst4(&msgs[i].msg_hdr, &packet_dst4, &local_ip4)) {
 				LOG_W("Missing destination address for inbound IPv4 UDP datagram");
 				continue;
 			}
@@ -831,6 +875,7 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow->host_fd_is_listener = true;
 				ctx->ipv4_udp_flows_by_key[key4] = std::move(flow_ptr);
 			}
+			flow->local_ip4 = local_ip4;
 
 			udp_send_packet4(ctx, key4.daddr4, key4.saddr4, key4.dport, key4.sport,
 			    data_ptr, data_len);
@@ -1074,8 +1119,8 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 			memcpy(&dest_addr.sin6_addr, ip->daddr, sizeof(dest_addr.sin6_addr));
 			dest_addr.sin6_port = htons(dest_port);
 		}
-		sendto(flow->host_fd, data, data_len, MSG_NOSIGNAL, (struct sockaddr*)&dest_addr,
-		    sizeof(dest_addr));
+		udp_send_to_host(
+		    flow, data, data_len, (struct sockaddr*)&dest_addr, sizeof(dest_addr));
 	}
 }
 
