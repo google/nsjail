@@ -308,8 +308,18 @@ static void compact_tcp_rx_buffer(Context* ctx, TcpFlow* flow) {
 }
 
 void tcp_destroy_flow(Context* ctx, TcpFlow* flow) {
+	const bool guest_done = flow->guest_eof && flow->rx_sent_offset >= flow->rx_buffer.size();
 	release_tcp_rx_buffer(ctx, flow);
 	if (flow->host_fd != -1) {
+		/* close() alone sends a FIN, which tells the peer that it has got the whole
+		 * stream. Reset the connection where that isn't true. */
+		if (!guest_done) {
+			const struct linger reset = {.l_onoff = 1, .l_linger = 0};
+			if (setsockopt(flow->host_fd, SOL_SOCKET, SO_LINGER, &reset,
+				sizeof(reset)) == -1) {
+				PLOG_W("setsockopt(SO_LINGER)");
+			}
+		}
 		if (flow->host_fd_in_epoll) {
 			epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, flow->host_fd, nullptr);
 			flow->host_fd_in_epoll = false;

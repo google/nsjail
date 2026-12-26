@@ -1389,6 +1389,58 @@ static void test_simultaneous_close_tap_eagain_preserves_guest_fin_ack() {
 	}
 }
 
+/* Puts a real TCP connection in place of the fixture's socketpair and returns the peer's end */
+static int use_loopback_tcp(TcpFixture* f) {
+	int listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	CHECK(listen_fd >= 0);
+	struct sockaddr_in addr = INIT_SOCKADDR_IN(AF_INET);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	CHECK(bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+	CHECK(listen(listen_fd, 1) == 0);
+	socklen_t len = sizeof(addr);
+	CHECK(getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &len) == 0);
+
+	int host_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	CHECK(host_fd >= 0);
+	CHECK(connect(host_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+	int peer_fd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+	CHECK(peer_fd >= 0);
+	close(listen_fd);
+
+	CHECK(dup3(host_fd, f->flow->host_fd, O_CLOEXEC) == f->flow->host_fd);
+	close(host_fd);
+	return peer_fd;
+}
+
+/* A guest that resets its connection must not look like one that finished it */
+static void test_guest_rst_resets_the_host_side() {
+	TcpFixture f;
+	int peer_fd = use_loopback_tcp(&f);
+	const uint8_t data[] = "half";
+	inject_guest_tcp4(&f.ctx, f.key4, 5000, 1000, NSTUN_TCP_FLAG_ACK, 65535, data, 4);
+	inject_guest_tcp4(
+	    &f.ctx, f.key4, 5004, 1000, NSTUN_TCP_FLAG_RST | NSTUN_TCP_FLAG_ACK, 65535);
+	CHECK(f.ctx.ipv4_tcp_flows_by_key.empty());
+
+	char buf[8];
+	CHECK(recv(peer_fd, buf, sizeof(buf), 0) == 4);
+	CHECK(recv(peer_fd, buf, sizeof(buf), 0) == -1 && errno == ECONNRESET);
+	close(peer_fd);
+}
+
+/* A guest that finished before its connection goes away did send everything */
+static void test_guest_fin_stays_a_fin() {
+	TcpFixture f;
+	int peer_fd = use_loopback_tcp(&f);
+	inject_guest_tcp4(
+	    &f.ctx, f.key4, 5000, 1000, NSTUN_TCP_FLAG_FIN | NSTUN_TCP_FLAG_ACK, 65535);
+	tcp_destroy_flow(&f.ctx, f.flow);
+
+	char buf[8];
+	CHECK(recv(peer_fd, buf, sizeof(buf), 0) == 0);
+	close(peer_fd);
+}
+
 }  // namespace
 
 int main() {
@@ -1411,5 +1463,7 @@ int main() {
 	test_clean_four_way_close_destroy_emits_no_spurious_rst();
 	test_epoll_in_err_hup_drains_buffered_response();
 	test_simultaneous_close_tap_eagain_preserves_guest_fin_ack();
+	test_guest_rst_resets_the_host_side();
+	test_guest_fin_stays_a_fin();
 	return 0;
 }
