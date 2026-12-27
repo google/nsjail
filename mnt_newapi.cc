@@ -559,10 +559,12 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 		mpt.src_fd = TEMP_FAILURE_RETRY(open(mpt.src.c_str(), O_PATH | O_CLOEXEC));
 		if (mpt.src_fd == -1) {
 			PLOG_W("open('%s', O_PATH | O_CLOEXEC) for bind source", QC(mpt.src));
+			return false;
 		} else if (fstat(mpt.src_fd, &st) == -1) {
 			PLOG_W("fstat('%s') for bind source", QC(mpt.src));
 			close(mpt.src_fd);
 			mpt.src_fd = -1;
+			return false;
 		} else {
 			src_stat_ok = true;
 			src_is_dir = S_ISDIR(st.st_mode);
