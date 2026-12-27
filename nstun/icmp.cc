@@ -411,7 +411,6 @@ void handle_icmp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payl
 
 static void handle_host_icmp(Context* ctx, IcmpFlow* flow) {
 	int fd = flow->host_fd;
-	flow->last_active = time(NULL);
 
 	constexpr int VLEN = 64;
 	struct mmsghdr msgs[VLEN];
@@ -456,6 +455,8 @@ static void handle_host_icmp(Context* ctx, IcmpFlow* flow) {
 			LOG_W("Dropping ICMP datagram from unexpected peer");
 			continue;
 		}
+		/* Only the peer keeps the flow open, not anybody who sends an echo reply */
+		flow->last_active = time(NULL);
 
 		if (flow->is_ipv6) {
 			if ((size_t)recv_len >= sizeof(icmp6_hdr)) {

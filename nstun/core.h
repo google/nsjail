@@ -113,6 +113,9 @@ struct UdpFlow : public Flow {
 	uint16_t bnd_port = 0;
 
 	bool host_fd_is_listener = false;
+	/* Host address a HOST_TO_GUEST client wrote to: replies have to come from it */
+	struct in_addr local_ip4 = {};
+	struct in6_addr local_ip6 = {};
 	std::deque<std::vector<uint8_t>> tx_queue;
 
 	~UdpFlow() override {
