@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cmdline.h"
+#include "config.h"
 #include "logs.h"
 #include "missing_defs.h"
 
@@ -178,6 +179,42 @@ static void probeMdweEnabled() {
 	int status = 0;
 	CHECK(waitpidRetry(pid, &status) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void testOomScoreAdjParsing() {
+	auto nsj = parseCmdline({"-Mo", "--disable_proc", "--", "/bin/true"});
+	CHECK(nsj != nullptr);
+	CHECK(!nsj->njc.has_oom_score_adj());
+
+	for (const char* content : {"name: \"oom-omitted\"\n", "{\"name\": \"oom-omitted\"}\n"}) {
+		TempFile file = writeTempConfig(content);
+		nsj_t parsed{};
+		CHECK(config::parseFile(&parsed, file.path.c_str()));
+		CHECK(!parsed.njc.has_oom_score_adj());
+	}
+
+	for (int score : {-1001, -1000, 0, 1000, 1001}) {
+		const std::string value = std::to_string(score);
+		const bool valid = score >= -1000 && score <= 1000;
+		nsj = parseCmdline({"-Mo", "--disable_proc", "--oom_score_adj", value, "--", "/bin/true"});
+		CHECK((nsj != nullptr) == valid);
+		if (valid) {
+			CHECK(nsj->njc.has_oom_score_adj());
+			CHECK(nsj->njc.oom_score_adj() == score);
+		}
+
+		const auto checkConfig = [score, valid](const std::string& content) {
+			TempFile file = writeTempConfig(content);
+			nsj_t parsed{};
+			CHECK(config::parseFile(&parsed, file.path.c_str()) == valid);
+			if (valid) {
+				CHECK(parsed.njc.has_oom_score_adj());
+				CHECK(parsed.njc.oom_score_adj() == score);
+			}
+		};
+		checkConfig("oom_score_adj: " + value + "\n");
+		checkConfig("{\"oomScoreAdj\": " + value + "}\n");
+	}
 }
 
 static void testCmdlineMdweParsing() {
@@ -415,6 +452,7 @@ int main(int argc, char* argv[]) {
 	const char* nsjail_bin = (argc >= 2) ? argv[1] : "./nsjail";
 	logs::setLogLevel(logs::FATAL);
 
+	testOomScoreAdjParsing();
 	testCmdlineMdweParsing();
 	testCmdlineBindMountOptions();
 	testLiveNsjailMdwe(nsjail_bin);

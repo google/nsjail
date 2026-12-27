@@ -28,6 +28,7 @@
 #include <getopt.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/oom.h>
 #include <pwd.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -1190,6 +1191,11 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		case 0x800: {
 			int32_t value = 0;
 			if (!parseSignedOption("oom_score_adj", optarg, &value)) {
+				return nullptr;
+			}
+			if (value < OOM_SCORE_ADJ_MIN || value > OOM_SCORE_ADJ_MAX) {
+				LOG_E("--oom_score_adj must be between %d and %d (got %d)",
+				    OOM_SCORE_ADJ_MIN, OOM_SCORE_ADJ_MAX, value);
 				return nullptr;
 			}
 			nsj->njc.set_oom_score_adj(value);
