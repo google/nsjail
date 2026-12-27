@@ -142,10 +142,12 @@ static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 		mpt.src_fd = TEMP_FAILURE_RETRY(open(mpt.src.c_str(), O_PATH | O_CLOEXEC));
 		if (mpt.src_fd == -1) {
 			PLOG_W("open('%s', O_PATH | O_CLOEXEC) for bind source", QC(mpt.src));
+			return false;
 		} else if (fstat(mpt.src_fd, &st) == -1) {
 			PLOG_W("fstat('%s') for bind source", QC(mpt.src));
 			close(mpt.src_fd);
 			mpt.src_fd = -1;
+			return false;
 		} else if (!proto.has_is_dir()) {
 			mpt.is_dir = S_ISDIR(st.st_mode);
 		}
@@ -393,19 +395,18 @@ static bool mountSinglePoint(mount_t* mpt, const char* newroot, const char* tmpd
 	 * granted to the sandbox. /proc/self/fd is only used as a stable name
 	 * for an already-open file descriptor, no path is re-resolved.
 	 */
-	if (mpt->src_fd >= 0 && !mpt->mpt->is_symlink()) {
-		if (have_proc_self_fd) {
-			srcpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
-			LOG_D("Bind source anchored to fd=%d %s", mpt->src_fd,
-			    QC(mpt->src));
-		} else {
-			static bool warned = false;
-			if (!warned) {
-				warned = true;
-				LOG_W("Bind source cannot be anchored without /proc/self/fd; "
-				      "falling back to the source path");
-			}
+	if ((mpt->flags & MS_BIND) && !mpt->src.empty() && !mpt->mpt->is_symlink() &&
+	    mpt->mpt->src_content().empty()) {
+		if (mpt->src_fd < 0) {
+			LOG_W("Refusing unanchored bind source '%s'", QC(mpt->src));
+			return false;
 		}
+		if (!have_proc_self_fd) {
+			LOG_W("Refusing bind source '%s' without /proc/self/fd", QC(mpt->src));
+			return false;
+		}
+		srcpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
+		LOG_D("Bind source anchored to fd=%d %s", mpt->src_fd, QC(mpt->src));
 	}
 
 	int root_fd = TEMP_FAILURE_RETRY(
