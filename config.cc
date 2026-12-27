@@ -26,6 +26,7 @@
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/util/json_util.h>
+#include <linux/oom.h>
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -99,6 +100,13 @@ bool parseLogLevel(const std::string& str, enum logs::llevel_t* ll) {
 }
 
 static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
+	if (njc.has_oom_score_adj() &&
+	    (njc.oom_score_adj() < OOM_SCORE_ADJ_MIN || njc.oom_score_adj() > OOM_SCORE_ADJ_MAX)) {
+		LOG_E("oom_score_adj must be between %d and %d (got %d)", OOM_SCORE_ADJ_MIN,
+		    OOM_SCORE_ADJ_MAX, njc.oom_score_adj());
+		return false;
+	}
+
 	nsj->njc.CopyFrom(njc);
 	/*
 	 * We need to copy the values from the protobuf message to the internal

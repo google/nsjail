@@ -28,6 +28,7 @@
 #include <getopt.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/oom.h>
 #include <pwd.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -181,7 +182,7 @@ static const struct custom_option custom_opts[] = {
     { { "use_core_scheduling", no_argument, nullptr, 0x709 }, "Enable Linux core scheduling (PR_SCHED_CORE, requires kernel >= 5.14)" },
     { { "user_net", no_argument, nullptr, 0x70A }, "Enable user-mode networking (nstun backend)" },
     { { "memory_deny_write_execute", no_argument, nullptr, 0x70B }, "Enable Memory-Deny-Write-Execute (PR_SET_MDWE with PR_MDWE_REFUSE_EXEC_GAIN, requires kernel >= 6.3). For effective W^X, also mount writable directories noexec and restrict memfd_create in seccomp" },
-    { { "oom_score_adj", required_argument, nullptr, 0x800 }, "OOM score adjustment for the sandbox (-1000 to 1000) (default: not set)" },
+    { { "oom_score_adj", required_argument, nullptr, 0x800 }, "OOM score adjustment (-1000 to 1000). Setting it, including to zero, requires a write before exec or launch fails. Even a matching value requires a successful write during launcher setup, so procfs must be writable even with --disable_proc. Lowering below the permitted minimum requires privilege. Omit to inherit without a write." },
 };
 // clang-format on
 
@@ -1190,6 +1191,11 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		case 0x800: {
 			int32_t value = 0;
 			if (!parseSignedOption("oom_score_adj", optarg, &value)) {
+				return nullptr;
+			}
+			if (value < OOM_SCORE_ADJ_MIN || value > OOM_SCORE_ADJ_MAX) {
+				LOG_E("--oom_score_adj must be between %d and %d (got %d)",
+				    OOM_SCORE_ADJ_MIN, OOM_SCORE_ADJ_MAX, value);
 				return nullptr;
 			}
 			nsj->njc.set_oom_score_adj(value);
