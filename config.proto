@@ -152,7 +152,12 @@ message NsJailConfig {
 	 * forbid `prctl(PR_SET_TSC, PR_TSC_ENABLE, ...)` in seccomp rules! (x86 and x86_64 only).
 	 * Dynamic binaries produced by GCC seem to rely on RDTSC, but static ones should work. */
 	optional bool disable_tsc = 28 [default = false];
-	/* OOM score adjustment for the sandbox (-1000 to 1000) */
+	/* OOM score adjustment for the sandbox (-1000 to 1000). If set, including zero,
+	 * nsjail must write /proc/self/oom_score_adj before executing the program or the launch
+	 * fails. Lowering the adjustment below the permitted minimum requires privilege.
+	 * Even a matching value requires a successful write during launcher setup, so procfs
+	 * must be writable even with --disable_proc.
+	 * Omit this field to inherit the existing adjustment without a write. */
 	optional int32 oom_score_adj = 29;
 
 	/* Various rlimits, the rlimit_as/rlimit_core/... are used only if

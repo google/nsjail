@@ -161,18 +161,27 @@ static const std::string concatArgs(const std::vector<const char*>& argv) {
 	return ret;
 }
 
+static bool applyOomScoreAdj(const nsj_t* nsj) {
+	if (!nsj->njc.has_oom_score_adj()) {
+		return true;
+	}
+	std::string score = std::to_string(nsj->njc.oom_score_adj());
+	if (!util::writeBufToFile(
+		"/proc/self/oom_score_adj", score.c_str(), score.length(), O_WRONLY)) {
+		LOG_E("Couldn't set /proc/self/oom_score_adj to '%s'", score.c_str());
+		return false;
+	}
+	return true;
+}
+
 static void newProc(
     nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err, int pipefd, pid_t expected_parent) {
 	/* Arm before setup begins; containProc() re-arms after changing credentials. */
 	if (!contain::setupParentDeathSignal(pipefd, expected_parent)) {
 		return;
 	}
-	if (nsj->njc.has_oom_score_adj()) {
-		std::string score = std::to_string(nsj->njc.oom_score_adj());
-		if (!util::writeBufToFile(
-			"/proc/self/oom_score_adj", score.c_str(), score.length(), O_WRONLY)) {
-			LOG_W("Couldn't set /proc/self/oom_score_adj to '%s'", score.c_str());
-		}
+	if (pipefd == -1 && !applyOomScoreAdj(nsj)) {
+		return;
 	}
 
 	if (!contain::setupFD(nsj, fd_in, fd_out, fd_err)) {
@@ -207,6 +216,9 @@ static void newProc(
 				return;
 			}
 			if (doneChar != kSubprocDoneChar) {
+				return;
+			}
+			if (!applyOomScoreAdj(nsj)) {
 				return;
 			}
 		}

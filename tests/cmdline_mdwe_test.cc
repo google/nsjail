@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
 #include <stdio.h>
@@ -6,6 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -80,22 +82,25 @@ struct TempFile {
 	TempFile& operator=(const TempFile&) = delete;
 };
 
-static TempFile writeTempConfig(const std::string& content) {
+static std::string tempPathTemplate() {
 	const char* tmpdir = getenv("TMPDIR");
 	if (tmpdir == nullptr || tmpdir[0] == '\0') {
 		tmpdir = "/tmp";
 	}
-	std::string tmpl = std::string(tmpdir) + "/nsjail-cmdline-mdwe-XXXXXX";
-	std::vector<char> buf(tmpl.begin(), tmpl.end());
-	buf.push_back('\0');
-	int fd = mkstemp(buf.data());
+	return std::string(tmpdir) + "/nsjail-cmdline-mdwe-XXXXXX";
+}
+
+static TempFile writeTempConfig(const std::string& content) {
+	std::string path = tempPathTemplate();
+	int fd = mkstemp(path.data());
 	CHECK(fd >= 0);
 	writeAll(fd, content.data(), content.size());
 	CHECK(close(fd) == 0);
-	return TempFile(std::string(buf.data()));
+	return TempFile(std::move(path));
 }
 
-static int runNsjail(const char* nsjail_bin, const std::vector<std::string>& args) {
+static int runNsjailCapture(const char* nsjail_bin, const std::vector<std::string>& args,
+    std::string* stderr_output) {
 	std::vector<std::string> storage;
 	storage.reserve(args.size() + 1);
 	storage.push_back(nsjail_bin);
@@ -109,18 +114,57 @@ static int runNsjail(const char* nsjail_bin, const std::vector<std::string>& arg
 	}
 	argv.push_back(nullptr);
 
+	int stderr_pipe[2];
+	if (stderr_output != nullptr) {
+		CHECK(pipe(stderr_pipe) == 0);
+	}
 	pid_t pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
+		if (stderr_output != nullptr) {
+			close(stderr_pipe[0]);
+			if (stderr_pipe[1] != STDERR_FILENO) {
+				int fd;
+				do {
+					fd = dup2(stderr_pipe[1], STDERR_FILENO);
+				} while (fd == -1 && errno == EINTR);
+				if (fd == -1) {
+					_exit(127);
+				}
+				close(stderr_pipe[1]);
+			}
+		}
 		execv(nsjail_bin, argv.data());
 		perror("execv(nsjail)");
 		_exit(127);
+	}
+
+	if (stderr_output != nullptr) {
+		close(stderr_pipe[1]);
+		stderr_output->clear();
+		char buf[4096];
+		for (;;) {
+			ssize_t n = read(stderr_pipe[0], buf, sizeof(buf));
+			if (n == -1 && errno == EINTR) {
+				continue;
+			}
+			CHECK(n >= 0);
+			if (n == 0) {
+				break;
+			}
+			stderr_output->append(buf, static_cast<size_t>(n));
+		}
+		close(stderr_pipe[0]);
 	}
 
 	int status = 0;
 	CHECK(waitpidRetry(pid, &status) == pid);
 	CHECK(WIFEXITED(status));
 	return WEXITSTATUS(status);
+}
+
+static int runNsjail(const char* nsjail_bin, const std::vector<std::string>& args) {
+	return runNsjailCapture(nsjail_bin, args, nullptr);
 }
 
 static void verifyMdweEnforced() {
@@ -388,6 +432,81 @@ static void testCmdlineBindMountOptions() {
 	}
 }
 
+static void testLiveOomScoreAdjFailClosed(const char* nsjail_bin) {
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		int fd;
+		do {
+			fd = open("/proc/self/oom_score_adj", O_WRONLY);
+		} while (fd == -1 && errno == EINTR);
+		if (fd == -1) {
+			_exit(errno);
+		}
+		ssize_t n;
+		do {
+			n = write(fd, "-1000", 5);
+		} while (n == -1 && errno == EINTR);
+		_exit(n == -1 ? errno : (n == 5 ? 0 : EIO));
+	}
+	int status = 0;
+	CHECK(waitpidRetry(pid, &status) == pid);
+	CHECK(WIFEXITED(status));
+	const int probe_rc = WEXITSTATUS(status);
+	if (probe_rc == 0) {
+		puts("cmdline_mdwe_test: skipping live oom_score_adj fail-closed assertions "
+		     "(-1000 write permitted here)");
+		return;
+	}
+	if (probe_rc != EPERM && probe_rc != EACCES) {
+		printf("cmdline_mdwe_test: skipping live oom_score_adj fail-closed assertions "
+		       "(-1000 probe failed: %s)\n",
+		    strerror(probe_rc));
+		return;
+	}
+
+	std::string dir = tempPathTemplate();
+	CHECK(mkdtemp(dir.data()) != nullptr);
+	const int chmod_rc = chmod(dir.c_str(), 0777);
+	if (chmod_rc != 0) {
+		rmdir(dir.c_str());
+	}
+	CHECK(chmod_rc == 0);
+	const std::string marker = dir + "/marker";
+	std::vector<std::string> args = {"-q", "-Mo", "--chroot", "/", "-B", dir + ":/tmp",
+	    "--user", "99999", "--group", "99999", "--disable_proc"};
+	const size_t command_offset = args.size();
+	args.insert(args.end(), {"--", "/bin/sh", "-c", ": > /tmp/marker"});
+	const int control_rc = runNsjail(nsjail_bin, args);
+	const bool control_created_marker = unlink(marker.c_str()) == 0;
+
+	int denied_rc = -1;
+	std::string stderr_output;
+	if (control_rc == 0 && control_created_marker) {
+		args.insert(args.begin() + command_offset, {"--oom_score_adj", "-1000"});
+		denied_rc = runNsjailCapture(nsjail_bin, args, &stderr_output);
+	}
+	struct stat st;
+	const bool marker_absent = lstat(marker.c_str(), &st) == -1 && errno == ENOENT;
+	if (!marker_absent) {
+		unlink(marker.c_str());
+	}
+	const int rmdir_rc = rmdir(dir.c_str());
+
+	CHECK(control_rc == 0);
+	CHECK(control_created_marker);
+	const bool has_diagnostic =
+	    stderr_output.find("Couldn't set /proc/self/oom_score_adj to '-1000'") != std::string::npos;
+	if (denied_rc != 255 || !has_diagnostic || !marker_absent) {
+		fprintf(stderr, "cmdline_mdwe_test: denied launch exit=%d, marker absent=%d\n%s",
+		    denied_rc, marker_absent, stderr_output.c_str());
+	}
+	CHECK(denied_rc == 255);
+	CHECK(has_diagnostic);
+	CHECK(marker_absent);
+	CHECK(rmdir_rc == 0);
+}
+
 static void testLiveNsjailMdwe(const char* nsjail_bin) {
 	/* Incompatible flags fail fast via real nsjail binary regardless of kernel version */
 	CHECK(runNsjail(
@@ -455,6 +574,7 @@ int main(int argc, char* argv[]) {
 	testOomScoreAdjParsing();
 	testCmdlineMdweParsing();
 	testCmdlineBindMountOptions();
+	testLiveOomScoreAdjFailClosed(nsjail_bin);
 	testLiveNsjailMdwe(nsjail_bin);
 
 	puts("cmdline_mdwe_test: passed");
