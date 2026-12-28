@@ -22,8 +22,10 @@
 #include "net.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/fib_rules.h>
 #include <net/if.h>
 #include <net/route.h>
@@ -219,6 +221,83 @@ static bool moveToNs(
 }
 #endif
 
+static bool markFdsAboveStdioCOEProc() {
+	int dirfd = TEMP_FAILURE_RETRY(open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+	if (dirfd == -1) {
+		const int saved_errno = errno;
+		PLOG_E("open('/proc/self/fd', O_DIRECTORY|O_RDONLY|O_CLOEXEC)");
+		errno = saved_errno;
+		return false;
+	}
+	DIR* dir = fdopendir(dirfd);
+	if (dir == nullptr) {
+		const int saved_errno = errno;
+		PLOG_E("fdopendir(fd=%d)", dirfd);
+		close(dirfd);
+		errno = saved_errno;
+		return false;
+	}
+	for (;;) {
+		errno = 0;
+		struct dirent* entry = readdir(dir);
+		if (entry == nullptr) {
+			if (errno != 0) {
+				const int saved_errno = errno;
+				PLOG_E("readdir('/proc/self/fd')");
+				closedir(dir);
+				errno = saved_errno;
+				return false;
+			}
+			break;
+		}
+		if (util::StrEq(".", entry->d_name) || util::StrEq("..", entry->d_name)) {
+			continue;
+		}
+		errno = 0;
+		char* endptr = nullptr;
+		long fd_val = strtol(entry->d_name, &endptr, 10);
+		if (errno != 0 || endptr == entry->d_name || *endptr != '\0' || fd_val < 0 ||
+		    fd_val > INT_MAX) {
+			LOG_E("Invalid file descriptor entry '%s' in /proc/self/fd", entry->d_name);
+			closedir(dir);
+			errno = EINVAL;
+			return false;
+		}
+		int fd = static_cast<int>(fd_val);
+		if (fd <= STDERR_FILENO || fd == dirfd) {
+			continue;
+		}
+		int flags = TEMP_FAILURE_RETRY(fcntl(fd, F_GETFD, 0));
+		if (flags == -1) {
+			if (errno == EBADF) {
+				continue;
+			}
+			const int saved_errno = errno;
+			PLOG_E("fcntl(fd=%d, F_GETFD, 0)", fd);
+			closedir(dir);
+			errno = saved_errno;
+			return false;
+		}
+		if ((flags & FD_CLOEXEC) == 0 &&
+		    TEMP_FAILURE_RETRY(fcntl(fd, F_SETFD, flags | FD_CLOEXEC)) == -1) {
+			const int saved_errno = errno;
+			PLOG_E("fcntl(fd=%d, F_SETFD, FD_CLOEXEC)", fd);
+			closedir(dir);
+			errno = saved_errno;
+			return false;
+		}
+	}
+	closedir(dir);
+	return true;
+}
+
+static bool markFdsAboveStdioCOE() {
+	if (util::makeRangeCOE(STDERR_FILENO + 1, ~0U)) {
+		return true;
+	}
+	return markFdsAboveStdioCOEProc();
+}
+
 static void pastaProcess(nsj_t* nsj, int pid, int err_pipe) {
 	std::string pid_str = std::to_string(pid);
 	std::vector<const char*> argv;
@@ -356,7 +435,12 @@ static void pastaProcess(nsj_t* nsj, int pid, int err_pipe) {
 		pasta_path = argv[0];
 	}
 
-	util::makeRangeCOE(STDERR_FILENO + 1, ~0U);
+	if (!markFdsAboveStdioCOE()) {
+		int err = errno != 0 ? errno : EIO;
+		LOG_E("Couldn't mark file descriptors above stderr close-on-exec for pasta");
+		util::writeToFd(err_pipe, &err, sizeof(err));
+		return;
+	}
 
 	/* LOG doesn't use STDERR_FILENO so it's fine to use it */
 	int err = 0;
