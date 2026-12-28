@@ -301,7 +301,9 @@ static void removeProc(nsj_t* nsj, pid_t pid) {
 	LOG_D("Removed pid=%d from the queue (IP:'%s', start time:'%s')", pid, p.remote_txt.c_str(),
 	    util::timeToStr(p.start).c_str());
 
-	close(p.pid_syscall_fd);
+	if (p.pid_syscall_fd >= 0) {
+		close(p.pid_syscall_fd);
+	}
 	nsj->pids.erase(pid);
 }
 
@@ -471,7 +473,24 @@ void killAndReapAll(nsj_t* nsj, int signal) {
 	}
 }
 
-static bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
+static void abortChild(nsj_t* nsj, pid_t pid, bool cleanup_cgroups) {
+	kill(pid, SIGCONT);
+	kill(pid, SIGKILL);
+	int status = 0;
+	if (TEMP_FAILURE_RETRY(wait4(pid, &status, 0, nullptr)) == -1 && errno != ECHILD) {
+		PLOG_W("wait4(pid=%d) failed while cleaning up failed child", pid);
+	}
+	if (cleanup_cgroups) {
+		if (nsj->njc.use_cgroupv2()) {
+			cgroup2::finishFromParent(nsj, pid);
+		} else {
+			cgroup::finishFromParent(nsj, pid);
+		}
+	}
+	removeProc(nsj, pid);
+}
+
+static bool initParent(nsj_t* nsj, pid_t pid, int pipefd, bool* cgroups_initialized) {
 	if (!net::initParent(nsj, pid, pipefd)) {
 		LOG_E("Couldn't initialize net namespace for pid=%d", pid);
 		return false;
@@ -486,6 +505,7 @@ static bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
 		LOG_E("Couldn't initialize cgroup user namespace for pid=%d", pid);
 		exit(0xff);
 	}
+	*cgroups_initialized = true;
 
 	if (!user::initNsFromParent(nsj, pid)) {
 		LOG_E("Couldn't initialize user namespace for pid=%d", pid);
@@ -570,8 +590,10 @@ pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err) {
 	}
 	addProc(nsj, pid, netfd);
 
-	if (!initParent(nsj, pid, parent_fd)) {
+	bool cgroups_initialized = false;
+	if (!initParent(nsj, pid, parent_fd, &cgroups_initialized)) {
 		close(parent_fd);
+		abortChild(nsj, pid, cgroups_initialized);
 		return -1;
 	}
 
@@ -581,6 +603,7 @@ pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err) {
 			LOG_W("Received error message from the child process before it has been "
 			      "executed");
 			close(parent_fd);
+			abortChild(nsj, pid, cgroups_initialized);
 			return -1;
 		}
 	}

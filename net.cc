@@ -431,11 +431,19 @@ static bool spawnPasta(nsj_t* nsj, int pid) {
 
 bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
 	bool nstun_started = false;
+	bool pasta_started = false;
 	bool init_success = false;
 	defer {
-		if (!init_success && nstun_started && nsj->pids[pid].nstun != nullptr) {
-			nstun_destroy_parent(nsj->pids[pid].nstun);
-			nsj->pids[pid].nstun = nullptr;
+		if (!init_success) {
+			if (nstun_started && nsj->pids[pid].nstun != nullptr) {
+				nstun_destroy_parent(nsj->pids[pid].nstun);
+				nsj->pids[pid].nstun = nullptr;
+			}
+			if (pasta_started && nsj->pids[pid].pasta_pid > 0) {
+				kill(nsj->pids[pid].pasta_pid, SIGKILL);
+				TEMP_FAILURE_RETRY(waitpid(nsj->pids[pid].pasta_pid, nullptr, 0));
+				nsj->pids[pid].pasta_pid = -1;
+			}
 		}
 	};
 
@@ -457,6 +465,7 @@ bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
 			if (!spawnPasta(nsj, pid)) {
 				return false;
 			}
+			pasta_started = true;
 		}
 	}
 	if (!nsj->njc.clone_newnet()) {
