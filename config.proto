@@ -366,8 +366,12 @@ message NsJailConfig {
 			optional bool enable_dns = 12 [default = false];
 			/* Map IP address as seen from container to the host nameserver */
 			optional string dns_forward = 13 [default = ""];
-			/* Remap connections to the gateway address to the host */
-			optional bool map_gw = 14 [default = true];
+			/*
+			 * Remap connections to the gateway address to the host. This also
+			 * exposes services which listen on the host's loopback only
+			 * (e.g. 127.0.0.1) to the jail, so it is disabled by default
+			 */
+			optional bool map_gw = 14 [default = false];
 
 			/* Configure TCP port forwarding from host to namespace */
 			optional string tcp_map_in = 15 [default = "none"];
