@@ -266,6 +266,24 @@ bool initNsFromChild(nsj_t* nsj) {
 	if (!nsj->njc.clone_newuser() && nsj->orig_euid != 0 &&
 	    nsj->uids[0].inside_id == getuid() && nsj->gids[0].inside_id == getgid() &&
 	    nsj->gids.size() == 1) {
+		/* Supplementary groups are not part of the requested credentials.
+		 * Drop them when permitted; an unprivileged launcher usually cannot,
+		 * in which case say so instead of retaining them silently. */
+		if (setgroups(0, nullptr) == -1) {
+			gid_t groups[64];
+			int ngroups = getgroups(64, groups);
+			bool extra = false;
+			for (int i = 0; i < ngroups; i++) {
+				if (groups[i] != getgid()) {
+					extra = true;
+				}
+			}
+			if (extra) {
+				LOG_W("Supplementary groups of the launcher are retained inside "
+				      "the jail (setgroups() is not permitted without a user "
+				      "namespace or CAP_SETGID)");
+			}
+		}
 		return true;
 	}
 

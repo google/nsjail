@@ -696,6 +696,10 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 			if (!parseSignedOption("log_fd", optarg, &value)) {
 				return nullptr;
 			}
+			if (!util::isFdOpen(value)) {
+				LOG_E("Invalid --log_fd %d: descriptor is not open", value);
+				return nullptr;
+			}
 			logs::logFile("", value);
 		} break;
 		case 0x0610: {
@@ -853,6 +857,13 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		case 0x0505: {
 			int value = 0;
 			if (!parseSignedOption("pass_fd", optarg, &value)) {
+				return nullptr;
+			}
+			/* Reject descriptors the launcher never opened: the number would
+			 * otherwise be reused by nsjail itself (log, listen or supervisor
+			 * socket) and that internal descriptor would leak into the jail. */
+			if (!util::isFdOpen(value)) {
+				LOG_E("Invalid --pass_fd %d: descriptor is not open", value);
 				return nullptr;
 			}
 			nsj->openfds.push_back(value);
@@ -1183,6 +1194,10 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		case 0x903: {
 			int32_t value = 0;
 			if (!parseSignedOption("nice_level", optarg, &value)) {
+				return nullptr;
+			}
+			if (value < -20 || value > 19) {
+				LOG_E("Invalid --nice_level %d: must be in [-20, 19]", value);
 				return nullptr;
 			}
 			nsj->njc.set_nice_level(value);
