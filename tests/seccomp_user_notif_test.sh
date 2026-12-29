@@ -1,8 +1,8 @@
 #!/bin/sh
 # Regression test for the seccomp USER_NOTIF guard in the shipped denylist
 # configs. A jailed process that can install a SECCOMP_RET_USER_NOTIF filter
-# can intercept another process's syscalls and read/write its memory, which is
-# the same capability the shipped configs block ptrace for. The configs must
+# can intercept another process's syscalls and read and write its memory, which
+# is the same capability the shipped configs block ptrace for. The configs must
 # therefore reject that specific seccomp() call while still allowing ordinary
 # filter installation, which nested sandboxes rely on.
 set -eu
@@ -76,10 +76,13 @@ fi
 # The policy under test is the one a shipped config actually ships, not a
 # hand-written copy: take the seccomp_string lines out of the bash config.
 policy_cfg=configs/bash-with-fake-geteuid.cfg
-grep '^seccomp_string:' "$policy_cfg" > "$T/policy.lines" || fail "no seccomp_string lines in $policy_cfg"
+grep '^seccomp_string:' "$policy_cfg" > "$T/shipped.lines" || fail "no seccomp_string lines in $policy_cfg"
 
+# A minimal config with no namespaces, no chroot and no mounts, so the probe is
+# exec'd straight from its host path and the only thing under test is the
+# seccomp policy.
 write_cfg() {
-    # $1 = destination, $2 = "guarded" or "unguarded"
+    # $1 = destination, $2 = policy file holding seccomp_string lines
     {
         echo 'name: "seccomp-user-notif-test"'
         echo 'mode: ONCE'
@@ -91,60 +94,52 @@ write_cfg() {
         echo 'clone_newpid: false'
         echo 'clone_newipc: false'
         echo 'clone_newuts: false'
+        echo 'clone_newcgroup: false'
         echo 'disable_no_new_privs: false'
-        echo "mount { src: \"$T\" dst: \"/probe\" is_bind: true rw: false }"
         echo 'exec_bin {'
-        echo '    path: "/probe/probe"'
+        echo "    path: \"$T/probe\""
         echo '}'
-        while IFS= read -r line; do
-            case "$2" in
-                unguarded)
-                    case "$line" in
-                        *SECCOMP_FILTER_FLAG_NEW_LISTENER*|*'KILL_PROCESS {'*|*'seccomp {'*) continue ;;
-                    esac
-                    ;;
-            esac
-            echo "$line"
-        done < "$T/policy.lines"
+        cat "$2"
     } > "$1"
 }
 
-write_cfg "$T/guarded.cfg" guarded
-write_cfg "$T/unguarded.cfg" unguarded
+printf 'seccomp_string: "DEFAULT ALLOW"\n' > "$T/unguarded.lines"
+write_cfg "$T/guarded.cfg" "$T/shipped.lines"
+write_cfg "$T/unguarded.cfg" "$T/unguarded.lines"
 
 run_case() {
-    # $1 = config, remaining args = expected substrings
-    cfg=$1
-    shift
-    out="$T/out.$(basename "$cfg").txt"
+    # $1 = config, $2 = output basename
     set +e
-    "$nsjail_bin" -q -C "$cfg" > "$out" 2>"$out.err"
-    rc=$?
+    "$nsjail_bin" -q -C "$1" > "$T/$2.out" 2> "$T/$2.err"
+    echo $? > "$T/$2.rc"
     set -e
-    printf '%s' "$rc" > "$T/rc"
 }
 
-# 2. Baseline: without the guard the listener install succeeds. If this case
-#    does not reproduce, the kernel or the probe changed and the test below
-#    would pass for the wrong reason.
-run_case "$T/unguarded.cfg"
-rc=$(cat "$T/rc")
-grep -q 'new_listener_rc=' "$T/out.unguarded.cfg.txt" \
-    || { cat "$T/out.unguarded.cfg.txt" "$T/out.unguarded.cfg.txt.err" >&2; fail "baseline: listener install did not succeed without the guard (rc=$rc)"; }
+# 2. Baseline: with a policy that carries no guard, the listener install
+#    succeeds. If this case does not reproduce, the kernel or the probe changed
+#    and the guarded case below would pass for the wrong reason.
+run_case "$T/unguarded.cfg" unguarded
+if ! grep -q 'new_listener_rc=' "$T/unguarded.out"; then
+    cat "$T/unguarded.out" "$T/unguarded.err" >&2
+    fail "baseline: the listener install did not succeed without the guard (rc=$(cat "$T/unguarded.rc"))"
+fi
 echo "ok: baseline - listener install succeeds without the guard"
 
-# 3. With the guard, the process must die at the listener install, and it must
-#    still have got through the plain filter install first.
-run_case "$T/guarded.cfg"
-rc=$(cat "$T/rc")
-grep -q 'plain_install_rc=0' "$T/out.guarded.cfg.txt" \
-    || { cat "$T/out.guarded.cfg.txt" "$T/out.guarded.cfg.txt.err" >&2; fail "guarded: plain filter install was blocked (rc=$rc)"; }
-if grep -q 'new_listener_rc=' "$T/out.guarded.cfg.txt"; then
-    cat "$T/out.guarded.cfg.txt" "$T/out.guarded.cfg.txt.err" >&2
-    fail "guarded: listener install was allowed (rc=$rc)"
+# 3. With the shipped policy, the process must get through the plain filter
+#    install and then die at the listener install.
+run_case "$T/guarded.cfg" guarded
+if ! grep -q 'plain_install_rc=0' "$T/guarded.out"; then
+    cat "$T/guarded.out" "$T/guarded.err" >&2
+    fail "guarded: the plain filter install was blocked (rc=$(cat "$T/guarded.rc"))"
 fi
-grep -q 'step=new_listener' "$T/out.guarded.cfg.txt" \
-    || { cat "$T/out.guarded.cfg.txt" "$T/out.guarded.cfg.txt.err" >&2; fail "guarded: probe never reached the listener step (rc=$rc)"; }
+if grep -q 'new_listener_rc=' "$T/guarded.out"; then
+    cat "$T/guarded.out" "$T/guarded.err" >&2
+    fail "guarded: the listener install was allowed (rc=$(cat "$T/guarded.rc"))"
+fi
+if ! grep -q 'step=new_listener' "$T/guarded.out"; then
+    cat "$T/guarded.out" "$T/guarded.err" >&2
+    fail "guarded: the probe never reached the listener step (rc=$(cat "$T/guarded.rc"))"
+fi
 echo "ok: guarded - listener install is killed, plain filter install still works"
 
 echo "PASS: seccomp USER_NOTIF guard"
