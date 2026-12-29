@@ -144,7 +144,8 @@ static bool containPrepareEnv(nsj_t* nsj, int parent_fd, pid_t expected_parent) 
 	LOG_D("setpriority(%d)", nsj->njc.nice_level());
 	errno = 0;
 	if (setpriority(PRIO_PROCESS, 0, nsj->njc.nice_level()) == -1 && errno != 0) {
-		PLOG_W("setpriority(%d)", nsj->njc.nice_level());
+		PLOG_E("setpriority(%d)", nsj->njc.nice_level());
+		return false;
 	}
 	if (!nsj->njc.skip_setsid()) {
 		if (setsid() == -1) {
@@ -362,27 +363,30 @@ static bool containMakeFdCOE(int fd, bool pass_fd) {
 	return true;
 }
 
-static bool containMakeFdsCOECloseRange(nsj_t* nsj) {
+static bool containMakeFdsCOECloseRange(nsj_t* nsj, int parent_fd) {
 	RETURN_ON_FAILURE(util::makeRangeCOE(0U, ~0U));
 	for (const auto fd : nsj->openfds) {
-		RETURN_ON_FAILURE(containMakeFdCOE(fd, /* pass_fd= */ true));
+		/* The supervisor socketpair is nsjail-internal and must never be
+		 * inherited by the sandboxee, even if its number was listed. */
+		RETURN_ON_FAILURE(containMakeFdCOE(fd, /* pass_fd= */ fd != parent_fd));
 	}
 	return true;
 }
 
-static bool containMakeFdsCOENaive(nsj_t* nsj) {
+static bool containMakeFdsCOENaive(nsj_t* nsj, int parent_fd) {
 	/*
 	 * Don't use getrlimit(RLIMIT_NOFILE) here, as it can return an artifically small value
 	 * (e.g. 32), which could be smaller than a maximum assigned number to file-descriptors
 	 * in this process. Just use some reasonably sane value (e.g. 1024)
 	 */
 	for (unsigned fd = 0; fd < 1024; fd++) {
-		RETURN_ON_FAILURE(containMakeFdCOE(fd, containPassFd(nsj, fd)));
+		RETURN_ON_FAILURE(
+		    containMakeFdCOE(fd, containPassFd(nsj, fd) && (int)fd != parent_fd));
 	}
 	return true;
 }
 
-static bool containMakeFdsCOEProc(nsj_t* nsj) {
+static bool containMakeFdsCOEProc(nsj_t* nsj, int parent_fd) {
 	int dirfd = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 	if (dirfd == -1) {
 		PLOG_D("open('/proc/self/fd', O_DIRECTORY|O_RDONLY|O_CLOEXEC)");
@@ -424,21 +428,22 @@ static bool containMakeFdsCOEProc(nsj_t* nsj) {
 			closedir(dir);
 			return false;
 		}
-		RETURN_ON_FAILURE(containMakeFdCOE(fd, containPassFd(nsj, fd)));
+		RETURN_ON_FAILURE(
+		    containMakeFdCOE(fd, containPassFd(nsj, fd) && fd != parent_fd));
 	}
 	closedir(dir);
 	return true;
 }
 
-static bool containMakeFdsCOE(nsj_t* nsj) {
+static bool containMakeFdsCOE(nsj_t* nsj, int parent_fd) {
 	RETURN_ON_FAILURE(containValidateDefaultStdioFds(nsj));
-	if (containMakeFdsCOECloseRange(nsj)) {
+	if (containMakeFdsCOECloseRange(nsj, parent_fd)) {
 		return true;
 	}
-	if (containMakeFdsCOEProc(nsj)) {
+	if (containMakeFdsCOEProc(nsj, parent_fd)) {
 		return true;
 	}
-	if (containMakeFdsCOENaive(nsj)) {
+	if (containMakeFdsCOENaive(nsj, parent_fd)) {
 		return true;
 	}
 	LOG_E("Couldn't mark relevant file-descriptors as close-on-exec with any known method");
@@ -493,7 +498,7 @@ bool containProc(nsj_t* nsj, int parent_fd, pid_t expected_parent) {
 	RETURN_ON_FAILURE(containMDWE(nsj));
 	RETURN_ON_FAILURE(containSetLimits(nsj));
 	RETURN_ON_FAILURE(containPrepareEnv(nsj, parent_fd, expected_parent));
-	RETURN_ON_FAILURE(containMakeFdsCOE(nsj));
+	RETURN_ON_FAILURE(containMakeFdsCOE(nsj, parent_fd));
 
 	return true;
 }

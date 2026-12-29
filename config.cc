@@ -105,7 +105,15 @@ static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
 	 * struct, because we need to perform some transformations on them.
 	 */
 	if (njc.has_log_fd()) {
+		if (!util::isFdOpen(njc.log_fd())) {
+			LOG_E("Invalid log_fd %d: descriptor is not open", njc.log_fd());
+			return false;
+		}
 		logs::logFile("", njc.log_fd());
+	}
+	if (njc.nice_level() < -20 || njc.nice_level() > 19) {
+		LOG_E("Invalid nice_level %d: must be in [-20, 19]", njc.nice_level());
+		return false;
 	}
 	if (njc.has_log_file()) {
 		logs::logFile(njc.log_file(), STDERR_FILENO);
@@ -134,6 +142,10 @@ static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
 		cmdline::addEnv(nsj, njc.envar(i));
 	}
 	for (ssize_t i = 0; i < njc.pass_fd_size(); i++) {
+		if (!util::isFdOpen(njc.pass_fd(i))) {
+			LOG_E("Invalid pass_fd %d: descriptor is not open", njc.pass_fd(i));
+			return false;
+		}
 		nsj->openfds.push_back(njc.pass_fd(i));
 		nsj->passfds.push_back(njc.pass_fd(i));
 	}

@@ -586,6 +586,10 @@ bool makeRangeCOE(unsigned int first, unsigned int last) {
 	return true;
 }
 
+bool isFdOpen(int fd) {
+	return fd >= 0 && TEMP_FAILURE_RETRY(fcntl(fd, F_GETFD, 0)) != -1;
+}
+
 const char* stripLeadingSlashes(const char* path) {
 	while (*path == '/') {
 		path++;
