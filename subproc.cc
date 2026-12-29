@@ -21,6 +21,8 @@
 
 #include "subproc.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -34,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -375,10 +378,12 @@ static int reapProc(nsj_t* nsj, pid_t pid, bool should_wait = false) {
 	int status;
 
 	if (wait4(pid, &status, should_wait ? 0 : WNOHANG, NULL) == pid) {
-		if (nsj->njc.use_cgroupv2()) {
-			cgroup2::finishFromParent(nsj, pid);
-		} else {
-			cgroup::finishFromParent(nsj, pid);
+		if (nsj->pids.count(pid) > 0) {
+			if (nsj->njc.use_cgroupv2()) {
+				cgroup2::finishFromParent(nsj, pid);
+			} else {
+				cgroup::finishFromParent(nsj, pid);
+			}
 		}
 
 		for (auto& pid_entry : nsj->pids) {
@@ -392,11 +397,18 @@ static int reapProc(nsj_t* nsj, pid_t pid, bool should_wait = false) {
 			}
 		}
 
-		std::string remote_txt = "[UNKNOWN]";
 		const auto& p = nsj->pids.find(pid);
-		if (p != nsj->pids.end()) {
-			remote_txt = p->second.remote_txt;
+		if (p == nsj->pids.end()) {
+			/*
+			 * PR_SET_CHILD_SUBREAPER (see runChild()) reparents the descendants of a jail
+			 * to us, so they can be reaped here while no jail tracks them. They belong to
+			 * no run: reap them quietly, and return -1 so that their status does not
+			 * replace the sandboxee's.
+			 */
+			LOG_D("Reaped untracked descendant pid=%d", pid);
+			return -1;
 		}
+		std::string remote_txt = p->second.remote_txt;
 
 		if (WIFEXITED(status)) {
 			LOG_I("pid=%d (%s) exited with status: %d, (PIDs left: %d)", pid,
@@ -430,7 +442,10 @@ int reapProc(nsj_t* nsj) {
 		if (si.si_code == CLD_KILLED && si.si_status == SIGSYS) {
 			seccompViolation(nsj, &si);
 		}
-		rv = reapProc(nsj, si.si_pid);
+		int ret = reapProc(nsj, si.si_pid);
+		if (ret >= 0) {
+			rv = ret;
+		}
 	}
 
 	time_t now = time(NULL);
@@ -455,6 +470,109 @@ int reapProc(nsj_t* nsj) {
 		}
 	}
 	return rv;
+}
+
+/*
+ * Without CLONE_NEWPID the master is the only process that can reap the sandboxee's
+ * descendants. The sandboxee, or one of its children, can call setsid()/setpgid(), which
+ * moves the escapee out of the process group that teardown signals, so it survives the
+ * jail: it keeps writing to --bind'ed host paths and ignores --time_limit, because
+ * nothing tracks its pid.
+ *
+ * Become a subreaper before the first clone (see runChild()) so those leftovers reparent
+ * to us instead of escaping to init, then, once no jail is left running, kill them. The
+ * sweep deliberately runs only when countProc() == 0: while a jail is alive an orphan can
+ * also be a legitimate process of that jail (its parent exited, the sandboxee did not),
+ * and only the per-jail containment of a PID namespace can tell the two apart.
+ */
+/* Set when a jail is started without CLONE_NEWPID, cleared once a sweep finds nothing left. */
+static bool leftovers_possible = false;
+
+void killLeftovers(nsj_t* nsj) {
+	if (nsj->njc.clone_newpid() || !leftovers_possible) {
+		/* With CLONE_NEWPID the kernel kills the whole PID namespace with its init. */
+		return;
+	}
+	if (countProc(nsj) > 0) {
+		return;
+	}
+
+	for (int round = 0; round < 50; round++) {
+		std::vector<pid_t> victims;
+		DIR* dir = opendir("/proc");
+		if (dir == nullptr) {
+			PLOG_W("opendir(/proc)");
+			return;
+		}
+		struct dirent* de;
+		while ((de = readdir(dir)) != nullptr) {
+			if (!isdigit((unsigned char)de->d_name[0])) {
+				continue;
+			}
+			pid_t pid = (pid_t)strtol(de->d_name, nullptr, 10);
+			if (pid <= 0 || pid == getpid() || nsj->pids.count(pid) > 0) {
+				continue;
+			}
+			/*
+			 * Field 4 of /proc/<pid>/stat is the ppid; the comm field can contain
+			 * spaces and parentheses, so parse after the last ')'.
+			 */
+			char path[64];
+			snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+			int fd = open(path, O_RDONLY | O_CLOEXEC);
+			if (fd == -1) {
+				continue;
+			}
+			char buf[512];
+			ssize_t nread = read(fd, buf, sizeof(buf) - 1);
+			close(fd);
+			if (nread <= 0) {
+				continue;
+			}
+			buf[nread] = '\0';
+			const char* rparen = strrchr(buf, ')');
+			if (rparen == nullptr) {
+				continue;
+			}
+			char state = 0;
+			int ppid = 0;
+			if (sscanf(rparen + 1, " %c %d", &state, &ppid) != 2) {
+				continue;
+			}
+			/* Only our own children that still run; zombies are reaped below. */
+			if (ppid != getpid() || state == 'Z') {
+				continue;
+			}
+			victims.push_back(pid);
+		}
+		closedir(dir);
+
+		if (victims.empty()) {
+			leftovers_possible = false;
+			return;
+		}
+		for (pid_t pid : victims) {
+			LOG_W("Killing leftover pid=%d: it outlived its jail (no CLONE_NEWPID)",
+			    (int)pid);
+			kill(pid, SIGKILL);
+		}
+		/*
+		 * No jail is running, so every child of ours is one of these leftovers or one of
+		 * their descendants, which reparent to us as well.
+		 */
+		for (int i = 0; i < 50; i++) {
+			int status;
+			pid_t ret = waitpid(-1, &status, WNOHANG);
+			if (ret == -1 && errno == ECHILD) {
+				break;
+			}
+			if (ret <= 0) {
+				struct timespec ts = {0, 2 * 1000 * 1000};
+				nanosleep(&ts, nullptr);
+			}
+		}
+	}
+	LOG_W("Leftover processes still present after sweep");
 }
 
 void killAndReapAll(nsj_t* nsj, int signal) {
@@ -521,6 +639,19 @@ static bool initParent(nsj_t* nsj, pid_t pid, int pipefd) {
 pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err) {
 	if (!net::limitConns(nsj, netfd)) {
 		return 0;
+	}
+	/*
+	 * Without CLONE_NEWPID the sandboxee and its children stay in our PID namespace, so
+	 * only we can reap the descendants that setsid()/setpgid() detaches from the jail's
+	 * process group. Ask the kernel to reparent those orphans to us; killLeftovers()
+	 * then runs at teardown. Not needed in EXECVE mode, where this process becomes the
+	 * sandboxee and no supervisor is left behind.
+	 */
+	if (!nsj->njc.clone_newpid() && nsj->njc.mode() != nsjail::Mode::EXECVE) {
+		if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == -1) {
+			PLOG_W("prctl(PR_SET_CHILD_SUBREAPER)");
+		}
+		leftovers_possible = true;
 	}
 	uint64_t flags = 0UL;
 	flags |= (nsj->njc.clone_newnet() ? CLONE_NEWNET : 0);
