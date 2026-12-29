@@ -251,6 +251,7 @@ static int listenMode(nsj_t* nsj) {
 		if (sigFatal > 0) {
 			subproc::killAndReapAll(
 			    nsj, nsj->njc.forward_signals() ? sigFatal.load() : SIGKILL);
+			subproc::killLeftovers(nsj);
 			logs::logStop(sigFatal);
 			close(listenfd);
 			return EXIT_SUCCESS;
@@ -297,6 +298,7 @@ static int listenMode(nsj_t* nsj) {
 			}
 		}
 		subproc::reapProc(nsj);
+		subproc::killLeftovers(nsj);
 	}
 }
 
@@ -310,6 +312,8 @@ static int standaloneMode(nsj_t* nsj) {
 		for (;;) {
 			int child_status = subproc::reapProc(nsj);
 			if (subproc::countProc(nsj) == 0) {
+				/* RERUN relaunches the sandboxee, so sweep before it does. */
+				subproc::killLeftovers(nsj);
 				if (nsj->njc.mode() == nsjail::Mode::ONCE) {
 					return child_status;
 				}
@@ -322,6 +326,7 @@ static int standaloneMode(nsj_t* nsj) {
 			if (sigFatal > 0) {
 				subproc::killAndReapAll(
 				    nsj, nsj->njc.forward_signals() ? sigFatal.load() : SIGKILL);
+				subproc::killLeftovers(nsj);
 				logs::logStop(sigFatal);
 				return (128 + sigFatal);
 			}

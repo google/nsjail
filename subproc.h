@@ -38,6 +38,8 @@ constexpr char kSubprocDoneChar = 'D';
 pid_t runChild(nsj_t* nsj, int netfd, int fd_in, int fd_out, int fd_err);
 int countProc(nsj_t* nsj);
 void displayProc(nsj_t* nsj);
+/* Kills processes that outlived their jail when no PID namespace contains them */
+void killLeftovers(nsj_t* nsj);
 void killAndReapAll(nsj_t* nsj, int signal);
 /* Returns the exit code of the first failing subprocess, or 0 if none fail */
 int reapProc(nsj_t* nsj);
