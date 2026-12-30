@@ -124,6 +124,7 @@ if ! grep -q 'new_listener_rc=' "$T/unguarded.out"; then
     fail "baseline: the listener install did not succeed without the guard (rc=$(cat "$T/unguarded.rc"))"
 fi
 echo "ok: baseline - listener install succeeds without the guard"
+sed 's/^/  baseline: /' "$T/unguarded.out"
 
 # 3. With the shipped policy, the process must get through the plain filter
 #    install and then die at the listener install.
@@ -141,5 +142,7 @@ if ! grep -q 'step=new_listener' "$T/guarded.out"; then
     fail "guarded: the probe never reached the listener step (rc=$(cat "$T/guarded.rc"))"
 fi
 echo "ok: guarded - listener install is killed, plain filter install still works"
+sed 's/^/  guarded: /' "$T/guarded.out"
+echo "  guarded: nsjail exit code $(cat "$T/guarded.rc")"
 
 echo "PASS: seccomp USER_NOTIF guard"
