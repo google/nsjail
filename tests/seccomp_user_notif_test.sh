@@ -119,6 +119,17 @@ run_case() {
 #    succeeds. If this case does not reproduce, the kernel or the probe changed
 #    and the guarded case below would pass for the wrong reason.
 run_case "$T/unguarded.cfg" unguarded
+if [ ! -s "$T/unguarded.out" ]; then
+    # The probe printed nothing, so nsjail never got as far as exec'ing it. On a
+    # host that refuses the jail itself (no user namespaces, no seccomp access)
+    # this is a capability skip, not a regression.
+    err=$(head -1 "$T/unguarded.err" 2>/dev/null || :)
+    case "$err" in
+        *"Operation not permitted"*|*"Permission denied"*|*clone*|*unshare*)
+            echo "SKIP: this host cannot create the jail: $err"
+            exit 77 ;;
+    esac
+fi
 if ! grep -q 'new_listener_rc=' "$T/unguarded.out"; then
     cat "$T/unguarded.out" "$T/unguarded.err" >&2
     fail "baseline: the listener install did not succeed without the guard (rc=$(cat "$T/unguarded.rc"))"
