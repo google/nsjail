@@ -1207,6 +1207,13 @@ std::unique_ptr<nsj_t> parseArgs(int argc, char* argv[]) {
 		return nullptr;
 	}
 
+	if (nsj->njc.mode() == nsjail::Mode::EXECVE && nsj->njc.has_time_limit() &&
+	    nsj->njc.time_limit() != 0) {
+		LOG_E("--time_limit cannot be enforced in EXECVE mode (no supervisor); "
+		      "use ONCE/RERUN/LISTEN mode or set time_limit to 0");
+		return nullptr;
+	}
+
 	if (nsj->njc.daemon() && !logs::logSet()) {
 		logs::logFile(_LOG_DEFAULT_FILE, STDERR_FILENO);
 	}
