@@ -228,7 +228,64 @@ static void test_rule_matches6() {
 	    matching_src.data(), loopback.data(), 1, 1));
 }
 
+static void test_fail_closed() {
+	nstun::Context ctx;
+	std::array<uint8_t, 16> src6{};
+	std::array<uint8_t, 16> dst6{};
+	dst6[15] = 1;
+
+	/* No rules: historical allow-all NAT behaviour. */
+	CHECK(nstun::evaluate_rules4(&ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP,
+	                             parse_ip4("10.0.0.2"), parse_ip4("192.0.2.1"), 12345, 443)
+	              .action == NSTUN_ACTION_ALLOW);
+	CHECK(nstun::evaluate_rules6(&ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP, src6.data(),
+	                             dst6.data(), 12345, 443)
+	              .action == NSTUN_ACTION_ALLOW);
+
+	/* Allow only guest -> 192.0.2.0/24:443/tcp. */
+	nstun_rule_t rule{};
+	rule.direction = NSTUN_DIR_GUEST_TO_HOST;
+	rule.action = NSTUN_ACTION_ALLOW;
+	rule.proto = NSTUN_PROTO_TCP;
+	rule.dst_ip4 = parse_ip4("192.0.2.0");
+	rule.dst_mask4 = parse_ip4("255.255.255.0");
+	rule.sport_end = 65535;
+	rule.dport_start = 443;
+	rule.dport_end = 443;
+	ctx.rules.push_back(rule);
+
+	CHECK(nstun::evaluate_rules4(&ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP,
+	                             parse_ip4("10.0.0.2"), parse_ip4("192.0.2.1"), 12345, 443)
+	              .action == NSTUN_ACTION_ALLOW);
+	/* Everything else fails closed, including other families/directions. */
+	CHECK(nstun::evaluate_rules4(&ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP,
+	                             parse_ip4("10.0.0.2"), parse_ip4("198.51.100.1"), 12345, 443)
+	              .action == NSTUN_ACTION_DROP);
+	CHECK(nstun::evaluate_rules4(&ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP,
+	                             parse_ip4("10.0.0.2"), parse_ip4("192.0.2.1"), 12345, 80)
+	              .action == NSTUN_ACTION_DROP);
+	CHECK(nstun::evaluate_rules4(&ctx, NSTUN_DIR_HOST_TO_GUEST, NSTUN_PROTO_TCP,
+	                             parse_ip4("192.0.2.1"), parse_ip4("10.0.0.2"), 443, 12345)
+	              .action == NSTUN_ACTION_DROP);
+	CHECK(nstun::evaluate_rules6(&ctx, NSTUN_DIR_GUEST_TO_HOST, NSTUN_PROTO_TCP, src6.data(),
+	                             dst6.data(), 12345, 443)
+	              .action == NSTUN_ACTION_DROP);
+
+	/* Unknown enum values must abort, not be ignored or widened. */
+	nstun_rule_t parsed{};
+	nsjail::NsJailConfig_UserNet_NstunRule cfg;
+	cfg.set_proto(static_cast<nsjail::NsJailConfig_UserNet_NstunRule_Protocol>(999));
+	CHECK(parse_common(cfg, &parsed) == nstun::RuleParseStatus::ABORT);
+	cfg.Clear();
+	cfg.set_direction(static_cast<nsjail::NsJailConfig_UserNet_NstunRule_Direction>(999));
+	CHECK(parse_common(cfg, &parsed) == nstun::RuleParseStatus::ABORT);
+	cfg.Clear();
+	cfg.set_action(static_cast<nsjail::NsJailConfig_UserNet_NstunRule_Action>(999));
+	CHECK(parse_common(cfg, &parsed) == nstun::RuleParseStatus::ABORT);
+}
+
 int main() {
+	test_fail_closed();
 	test_ip4_cidr();
 	test_ip6_cidr();
 	test_ipv6_redirect_presence();
