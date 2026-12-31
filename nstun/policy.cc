@@ -111,7 +111,9 @@ RuleResult evaluate_rules4(Context* ctx, nstun_direction_t dir, nstun_proto_t pr
 		}
 		return res;
 	}
-	return {NSTUN_ACTION_ALLOW, 0, 0, false, {}}; /* Default allow */
+	/* Fail closed once a policy is configured. With no rules at all, keep
+	 * the historical allow-all NAT behaviour. */
+	return {ctx->rules.empty() ? NSTUN_ACTION_ALLOW : NSTUN_ACTION_DROP, 0, 0, false, {}};
 }
 
 static bool ip6_masked_eq(const uint8_t* a, const uint8_t* b, const uint8_t* mask) {
@@ -163,7 +165,9 @@ RuleResult evaluate_rules6(Context* ctx, nstun_direction_t dir, nstun_proto_t pr
 		}
 		return res;
 	}
-	return {NSTUN_ACTION_ALLOW, 0, 0, false, {}}; /* Default allow */
+	/* Fail closed once a policy is configured. With no rules at all, keep
+	 * the historical allow-all NAT behaviour. */
+	return {ctx->rules.empty() ? NSTUN_ACTION_ALLOW : NSTUN_ACTION_DROP, 0, 0, false, {}};
 }
 
 template <typename RuleMsg>
@@ -200,6 +204,13 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 		return RuleParseStatus::ABORT;
 	}
 
+	if (r.direction() !=
+		    nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST &&
+	    r.direction() !=
+		    nsjail::NsJailConfig_UserNet_NstunRule_Direction_GUEST_TO_HOST) {
+		LOG_E("Unknown nstun rule direction: %d", (int)r.direction());
+		return RuleParseStatus::ABORT;
+	}
 	if (r.direction() == nsjail::NsJailConfig_UserNet_NstunRule_Direction_HOST_TO_GUEST) {
 		nr->direction = NSTUN_DIR_HOST_TO_GUEST;
 	} else {
@@ -219,9 +230,17 @@ RuleParseStatus fill_rule_common(const RuleMsg& r, nstun_rule_t* nr) {
 	} else if (r.action() == nsjail::NsJailConfig_UserNet_NstunRule_Action_ENCAP_CONNECT) {
 		nr->action = NSTUN_ACTION_ENCAP_CONNECT;
 	} else {
-		return RuleParseStatus::IGNORE;
+		LOG_E("Unknown nstun rule action: %d", (int)r.action());
+		return RuleParseStatus::ABORT;
 	}
 
+	if (r.proto() != nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ANY &&
+	    r.proto() != nsjail::NsJailConfig_UserNet_NstunRule_Protocol_TCP &&
+	    r.proto() != nsjail::NsJailConfig_UserNet_NstunRule_Protocol_UDP &&
+	    r.proto() != nsjail::NsJailConfig_UserNet_NstunRule_Protocol_ICMP) {
+		LOG_E("Unknown nstun rule protocol: %d", (int)r.proto());
+		return RuleParseStatus::ABORT;
+	}
 	if (r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_TCP) {
 		nr->proto = NSTUN_PROTO_TCP;
 	} else if (r.proto() == nsjail::NsJailConfig_UserNet_NstunRule_Protocol_UDP) {
