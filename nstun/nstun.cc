@@ -182,6 +182,13 @@ static void networkLoop(Context* ctx) {
 } /* namespace nstun */
 
 bool nstun_init_child(int sock, nsj_t* nsj) {
+	const std::string& ns_iface = nsj->njc.user_net().ns_iface();
+	if (ns_iface.empty() || ns_iface.size() >= IFNAMSIZ) {
+		LOG_E("Invalid user_net.ns_iface '%.32s': interface name must be 1-%d characters",
+		    ns_iface.c_str(), IFNAMSIZ - 1);
+		return false;
+	}
+
 	/* Create TUN device. */
 	int tap_fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (tap_fd < 0) {
