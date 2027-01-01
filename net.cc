@@ -677,7 +677,20 @@ const std::string connToText(int fd, bool remote, struct sockaddr_in6* addr_or_n
 	return res;
 }
 
+static bool checkIfaceName(const char* ifacename) {
+	if (strlen(ifacename) >= IF_NAMESIZE) {
+		LOG_E("Interface name '%s' is too long (max %d characters)", ifacename,
+		    IF_NAMESIZE - 1);
+		return false;
+	}
+	return true;
+}
+
 static bool ifaceUp(const char* ifacename) {
+	if (!checkIfaceName(ifacename)) {
+		return false;
+	}
+
 	int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
 	if (sock == -1) {
 		PLOG_E("socket(AF_INET, SOCK_STREAM, IPPROTO_IP)");
@@ -710,6 +723,10 @@ static bool ifaceUp(const char* ifacename) {
 
 static bool ifaceConfig(const std::string& iface, const std::string& ip, const std::string& mask,
     const std::string& gw) {
+	if (!checkIfaceName(iface.c_str())) {
+		return false;
+	}
+
 	int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
 	if (sock == -1) {
 		PLOG_E("socket(AF_INET, SOCK_STREAM, IPPROTO_IP)");
