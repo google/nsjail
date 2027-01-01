@@ -678,8 +678,12 @@ const std::string connToText(int fd, bool remote, struct sockaddr_in6* addr_or_n
 }
 
 static bool checkIfaceName(const char* ifacename) {
+	if (ifacename == nullptr || ifacename[0] == '\0') {
+		LOG_E("Interface name must not be empty");
+		return false;
+	}
 	if (strlen(ifacename) >= IF_NAMESIZE) {
-		LOG_E("Interface name '%s' is too long (max %d characters)", ifacename,
+		LOG_E("Interface name '%.32s' is too long (max %d characters)", ifacename,
 		    IF_NAMESIZE - 1);
 		return false;
 	}
