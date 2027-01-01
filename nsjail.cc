@@ -264,8 +264,16 @@ static int listenMode(nsj_t* nsj) {
 			if (connfd >= 0) {
 				int in[2];
 				int out[2];
-				if (pipe(in) != 0 || pipe(out) != 0) {
+				if (pipe(in) != 0) {
 					PLOG_E("pipe");
+					close(connfd);
+					continue;
+				}
+				if (pipe(out) != 0) {
+					PLOG_E("pipe");
+					close(in[0]);
+					close(in[1]);
+					close(connfd);
 					continue;
 				}
 
@@ -357,8 +365,11 @@ int main(int argc, char* argv[]) {
 	if (!nsj) {
 		LOG_F("Couldn't parse cmdline options");
 	}
-	if (nsj->njc.daemon() && (daemon(/* nochdir= */ 1, /* noclose= */ 0) == -1)) {
-		PLOG_F("daemon");
+	if (nsj->njc.daemon()) {
+		if (daemon(/* nochdir= */ 1, /* noclose= */ 0) == -1) {
+			PLOG_F("daemon");
+		}
+		logs::closeLogStderr();
 	}
 	cmdline::logParams(nsj.get());
 	if (!nsjail::setSigHandlers()) {
@@ -376,6 +387,10 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (nsj->njc.use_cgroupv2()) {
+		if (nsj->njc.cgroup_net_cls_classid() != 0U) {
+			LOG_E("cgroup_net_cls_classid is not supported with cgroup v2");
+			return -1;
+		}
 		if (!cgroup2::setup(nsj.get())) {
 			LOG_E("Couldn't setup parent cgroup (cgroupv2)");
 			return -1;

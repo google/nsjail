@@ -67,6 +67,8 @@ message Stat {
 
 	repeated Path fs_access = 1;
 	repeated NetResource net_access = 2;
+	// Syscalls that were not recorded because of the memory limit on the statistics
+	optional uint64 omitted_records = 3 [default = 0];
 }
 
 // vim: set noexpandtab ts=4 sw=4:

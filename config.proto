@@ -114,6 +114,9 @@ message NsJailConfig {
 	/* Minimum log level displayed.
 	   See 'msg LogLevel' description for more */
 	optional LogLevel log_level = 17;
+	/* Messages at or above this level are also written to stderr, independently of
+	   log_level. No effect when the log already goes to stderr, or in daemon mode */
+	optional LogLevel log_stderr_level = 102;
 
 	/* Should the current environment variables be kept
 	   when executing the binary */
@@ -226,6 +229,11 @@ message NsJailConfig {
 	optional string seccomp_unotify_report = 100;
 	/* Use Linux core scheduling (PR_SCHED_CORE, requires kernel >= 5.14) */
 	optional bool use_core_scheduling = 101 [default = false];
+	/* Enable Linux Memory-Deny-Write-Execute (PR_SET_MDWE with PR_MDWE_REFUSE_EXEC_GAIN,
+	   requires kernel >= 6.3). Blocks creating new writable+executable mappings and adding
+	   PROT_EXEC to existing mappings. Effective W^X enforcement also requires mounting
+	   writable directories with noexec and restricting memfd_create in seccomp policies. */
+	optional bool memory_deny_write_execute = 103 [default = false];
 
 	/* If > 0, maximum cumulative size of RAM used inside any jail */
 	optional uint64 cgroup_mem_max = 71 [default = 0]; /* In bytes */

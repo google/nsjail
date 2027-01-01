@@ -25,10 +25,39 @@ inline bool ip4_is_link_local(uint32_t addr_nbo) {
 	return (ntohl(addr_nbo) & 0xFFFF0000U) == 0xA9FE0000U;
 }
 
+inline bool ip4_is_multicast(uint32_t addr_nbo) {
+	return (ntohl(addr_nbo) & 0xF0000000U) == 0xE0000000U;
+}
+
+inline uint32_t ip4_from_bytes(const uint8_t addr[IPV4_ADDR_LEN]) {
+	uint32_t out;
+	memcpy(&out, addr, sizeof(out));
+	return out;
+}
+
+inline in6_addr ip6_from_bytes(const uint8_t addr[IPV6_ADDR_LEN]) {
+	in6_addr out;
+	memcpy(&out, addr, sizeof(out));
+	return out;
+}
+
 inline bool ip6_is_aws_local_service(const uint8_t addr[16]) {
 	/* AWS reserves fd00:ec2::/32 for instance-local services, including IMDS. */
 	constexpr uint8_t prefix[] = {0xFD, 0x00, 0x0E, 0xC2};
 	return memcmp(addr, prefix, sizeof(prefix)) == 0;
+}
+
+inline bool sockaddr_matches_ip4(const struct sockaddr_storage& peer, uint32_t expected_addr) {
+	if (peer.ss_family != AF_INET) return false;
+	const auto* peer4 = reinterpret_cast<const struct sockaddr_in*>(&peer);
+	return peer4->sin_addr.s_addr == expected_addr;
+}
+
+inline bool sockaddr_matches_ip6(
+    const struct sockaddr_storage& peer, const uint8_t expected_addr[IPV6_ADDR_LEN]) {
+	if (peer.ss_family != AF_INET6) return false;
+	const auto* peer6 = reinterpret_cast<const struct sockaddr_in6*>(&peer);
+	return memcmp(&peer6->sin6_addr, expected_addr, IPV6_ADDR_LEN) == 0;
 }
 
 struct __attribute__((packed)) ip4_hdr {

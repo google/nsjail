@@ -21,6 +21,7 @@
 
 #include "config.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <google/protobuf/text_format.h>
@@ -32,6 +33,7 @@
 #include <sys/types.h>
 
 #include <list>
+#include <limits>
 #include <string>
 
 #include "caps.h"
@@ -47,6 +49,10 @@ namespace config {
 
 uint64_t adjustRLimit(int res, const nsjail::RLimit& rl, const uint64_t val, unsigned long mul) {
 	if (rl == nsjail::RLimit::VALUE) {
+		if (mul != 0 && val > std::numeric_limits<uint64_t>::max() / mul) {
+			LOG_F("RLIMIT %s (%d) value overflows after applying its unit multiplier",
+			    util::rLimName(res).c_str(), res);
+		}
 		return (val * mul);
 	}
 	if (rl == nsjail::RLimit::SOFT) {
@@ -60,6 +66,36 @@ uint64_t adjustRLimit(int res, const nsjail::RLimit& rl, const uint64_t val, uns
 	}
 	LOG_F("Unknown rlimit value type for rlimit:%d", res);
 	abort();
+}
+
+static bool logLevelFromProto(const nsjail::LogLevel level, enum logs::llevel_t* ll) {
+	switch (level) {
+	case nsjail::LogLevel::DEBUG:
+		*ll = logs::DEBUG;
+		return true;
+	case nsjail::LogLevel::INFO:
+		*ll = logs::INFO;
+		return true;
+	case nsjail::LogLevel::WARNING:
+		*ll = logs::WARNING;
+		return true;
+	case nsjail::LogLevel::ERROR:
+		*ll = logs::ERROR;
+		return true;
+	case nsjail::LogLevel::FATAL:
+		*ll = logs::FATAL;
+		return true;
+	}
+	return false;
+}
+
+bool parseLogLevel(const std::string& str, enum logs::llevel_t* ll) {
+	std::string name(str);
+	for (char& c : name) {
+		c = (char)toupper((unsigned char)c);
+	}
+	nsjail::LogLevel level;
+	return nsjail::LogLevel_Parse(name, &level) && logLevelFromProto(level, ll);
 }
 
 static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
@@ -76,24 +112,20 @@ static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
 	}
 
 	if (njc.has_log_level()) {
-		switch (njc.log_level()) {
-		case nsjail::LogLevel::DEBUG:
-			logs::setLogLevel(logs::DEBUG);
-			break;
-		case nsjail::LogLevel::INFO:
-			logs::setLogLevel(logs::INFO);
-			break;
-		case nsjail::LogLevel::WARNING:
-			logs::setLogLevel(logs::WARNING);
-			break;
-		case nsjail::LogLevel::ERROR:
-			logs::setLogLevel(logs::ERROR);
-			break;
-		case nsjail::LogLevel::FATAL:
-			logs::setLogLevel(logs::FATAL);
-			break;
-		default:
+		enum logs::llevel_t ll;
+		if (!logLevelFromProto(njc.log_level(), &ll)) {
 			LOG_E("Unknown log_level: %d", njc.log_level());
+			return false;
+		}
+		logs::setLogLevel(ll);
+	}
+	if (njc.has_log_stderr_level()) {
+		enum logs::llevel_t ll;
+		if (!logLevelFromProto(njc.log_stderr_level(), &ll)) {
+			LOG_E("Unknown log_stderr_level: %d", njc.log_stderr_level());
+			return false;
+		}
+		if (!logs::setLogStderrLevel(ll)) {
 			return false;
 		}
 	}
@@ -132,7 +164,7 @@ static bool parseInternal(nsj_t* nsj, const nsjail::NsJailConfig& njc) {
 		for (ssize_t i = 0; i < njc.exec_bin().arg().size(); i++) {
 			nsj->argv.push_back(njc.exec_bin().arg(i));
 		}
-		if (njc.exec_bin().has_arg0()) {
+		if (njc.exec_bin().has_arg0() && !nsj->argv.empty()) {
 			nsj->argv[0] = njc.exec_bin().arg0();
 		}
 		nsj->exec_fd = njc.exec_bin().exec_fd();
@@ -199,6 +231,10 @@ bool parseFile(nsj_t* nsj, const char* file) {
 	}
 
 	if (json_status.ok() && !text_parsed) {
+		if (!json_nsc.IsInitialized()) {
+			LOG_E("Config file %s is missing required fields", QC(file));
+			return false;
+		}
 		if (!parseInternal(nsj, json_nsc)) {
 			LOG_W("Couldn't parse the ProtoJSON from %s", QC(file));
 			return false;
@@ -209,6 +245,10 @@ bool parseFile(nsj_t* nsj, const char* file) {
 	}
 
 	if (text_parsed && !json_status.ok()) {
+		if (!text_nsc.IsInitialized()) {
+			LOG_E("Config file %s is missing required fields", QC(file));
+			return false;
+		}
 		if (!parseInternal(nsj, text_nsc)) {
 			LOG_W("Couldn't parse the TextProto from %s", QC(file));
 			return false;

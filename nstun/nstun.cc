@@ -134,12 +134,7 @@ static void networkLoop(Context* ctx) {
 			break;
 		}
 
-		time_t now = time(NULL);
-		if (now - last_gc >= 2) {
-			garbage_collect(ctx);
-			last_gc = now;
-		}
-
+		bool tap_ready = false;
 		for (int i = 0; i < nfds; ++i) {
 			int fd = events[i].data.fd;
 
@@ -148,19 +143,38 @@ static void networkLoop(Context* ctx) {
 				(void)TEMP_FAILURE_RETRY(read(ctx->stop_fd, &value, sizeof(value)));
 				return;
 			} else if (fd == ctx->tap_fd) {
+				/* Defer TUN reads until after host events in this
+				 * epoll_wait batch so a guest RST+SYN burst cannot
+				 * reuse an FD number before stale epoll events for
+				 * the closed FD are dispatched. */
+				tap_ready = true;
+			} else {
+				handle_host_events(ctx, fd, events[i].events);
+			}
+		}
+
+		if (tap_ready) {
+			for (int burst = 0; burst < 64; ++burst) {
 				ssize_t n = TEMP_FAILURE_RETRY(
 				    read(ctx->tap_fd, buf.get(), TUN_FRAME_BUF_SIZE));
 				if (n <= 0) {
 					if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-						continue;
+						break;
 					}
 					PLOG_E("read(tap_fd) failed or EOF");
 					return;
 				}
 				handle_tun_frame(ctx, buf.get(), n);
-			} else {
-				handle_host_events(ctx, fd, events[i].events);
 			}
+		}
+
+		/* Run GC after draining epoll events and TUN frames so closing a stale
+		 * flow FD cannot let accept4()/socket() reuse that FD number before
+		 * stale entries in this events[] batch are dispatched. */
+		time_t now = time(NULL);
+		if (now - last_gc >= 2) {
+			garbage_collect(ctx);
+			last_gc = now;
 		}
 	}
 }
@@ -243,6 +257,7 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 			close(tap_fd);
 			return false;
 		}
+		ctx->ip4_configured = true;
 	}
 	if (!nsj->njc.user_net().gw4().empty()) {
 		if (!assign_ip(nsj->njc.user_net().gw4(), &ctx->host_ip4)) {
@@ -258,6 +273,7 @@ bool nstun_init_parent(int sock, nsj_t* nsj, struct nstun_context_handle** out_h
 			close(tap_fd);
 			return false;
 		}
+		ctx->ip6_configured = true;
 	}
 	if (!nsj->njc.user_net().gw6().empty()) {
 		if (inet_pton(AF_INET6, nsj->njc.user_net().gw6().c_str(), ctx->host_ip6) != 1) {

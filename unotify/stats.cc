@@ -21,6 +21,13 @@ static std::mutex stats_mu;
  * Uses std::map which requires SyscallRecord to have operator<. */
 static std::map<SyscallRecord, size_t> stats;
 
+/* Distinct records are kept until the report is written, and their keys (paths, argv, envp)
+ * come from the sandboxee. The supervisor is not covered by the jail's rlimits or cgroup, so
+ * bound the memory they take. Records that are already kept continue to be counted. */
+static constexpr size_t kMaxStatsBytes = 64 * 1024 * 1024;
+static size_t stats_bytes = 0;
+static uint64_t stats_omitted = 0;
+
 /* Reports can contain traced argv and environment data. Write privately and replace the
  * destination instead of following it. */
 static bool writeReportAtomically(const std::string& path, const std::string& report) {
@@ -56,9 +63,38 @@ static bool writeReportAtomically(const std::string& path, const std::string& re
 	return true;
 }
 
+static size_t pathInfoSize(const PathInfoRecord& rec) {
+	return rec.path.size() + rec.mode_extra.size();
+}
+
+static size_t recordSize(const SyscallRecord& rec) {
+	size_t size = sizeof(rec) + rec.name.size() + pathInfoSize(rec.res.path1) +
+		      pathInfoSize(rec.res.path2) + pathInfoSize(rec.res.net_path) +
+		      rec.res.net_endpoint.size();
+	for (const auto& arg : rec.args) {
+		size += sizeof(arg) + arg.size();
+	}
+	return size;
+}
+
 void addStat(const SyscallRecord& rec) {
 	std::lock_guard<std::mutex> lock(stats_mu);
-	stats[rec]++;
+	auto it = stats.lower_bound(rec);
+	if (it != stats.end() && !(rec < it->first)) {
+		it->second++;
+		return;
+	}
+	size_t size = recordSize(rec);
+	if (size > kMaxStatsBytes - stats_bytes) {
+		if (stats_omitted++ == 0) {
+			LOG_W("unotify statistics are limited to %zu bytes, distinct syscalls that "
+			      "no longer fit are not recorded",
+			    kMaxStatsBytes);
+		}
+		return;
+	}
+	stats_bytes += size;
+	stats.emplace_hint(it, rec, 1);
 }
 
 static void fillPathInfoPb(Stat_Path* pb, const PathInfoRecord& rec) {
@@ -127,9 +163,11 @@ void printStats(nsj_t* nsj) {
 
 	std::map<PathInfoRecord, FsStats> fs_stats;
 	std::map<NetInfoRecord, NetStats> net_stats;
+	uint64_t omitted = 0;
 
 	{
 		std::lock_guard<std::mutex> lock(stats_mu);
+		omitted = stats_omitted;
 		for (const auto& [rec, count] : stats) {
 			SyscallKey sys_key{rec.name, rec.args};
 
@@ -167,6 +205,9 @@ void printStats(nsj_t* nsj) {
 	}
 
 	Stat report_pb;
+	if (omitted > 0) {
+		report_pb.set_omitted_records(omitted);
+	}
 
 	for (const auto& [path_rec, fs_stat] : fs_stats) {
 		Stat_Path* fs_pb = report_pb.add_fs_access();

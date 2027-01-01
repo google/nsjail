@@ -64,16 +64,23 @@ struct mount_t {
 	const nsjail::MountPt* mpt;
 	std::string src;
 	std::string dst;
+	std::string fs_options;
 	uintptr_t flags;
 	bool is_dir;
 	bool mounted;
+	bool submounts_restricted; /* Legacy backend already locked down cloned submounts */
 	int fd; /* Used by new API for deferred remount */
+	int src_fd; /* O_PATH handle to a bind source, used to anchor the mount */
 };
 
 bool initNs(nsj_t* nsj);
 std::unique_ptr<std::string> findWorkDir(nsj_t* nsj, const char* purpose);
 const std::string describeMountPt(const nsjail::MountPt& mpt);
 const std::string flagsToStr(unsigned long flags);
+bool openParentAtNoFollow(int root_fd, const std::string& dst, bool allow_trailing_slash,
+    int* parent_fd_out, std::string* basename_out);
+bool createMountTargetAt(int parent_fd, const char* basename, bool is_dir, const std::string& dst,
+    bool allow_file_over_symlink);
 
 }  // namespace mnt
 

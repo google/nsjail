@@ -39,11 +39,10 @@ bool configIface(nsj_t* nsj) {
 	struct ifreq ifr = {};
 	snprintf(ifr.ifr_name, IFNAMSIZ, "%s", nsj->njc.user_net().ns_iface().c_str());
 
-	struct in_addr addr;
-	struct sockaddr_in* sa = (struct sockaddr_in*)(&ifr.ifr_addr);
-
-	/* Set IP Address */
+	/* Configure IPv4 address, point-to-point destination, and netmask */
 	if (!nsj->njc.user_net().ip4().empty()) {
+		struct in_addr addr;
+		struct sockaddr_in* sa = (struct sockaddr_in*)(&ifr.ifr_addr);
 		if (inet_pton(AF_INET, nsj->njc.user_net().ip4().c_str(), &addr) != 1) {
 			LOG_E("Cannot convert '%s' into an IPv4 address",
 			    nsj->njc.user_net().ip4().c_str());
@@ -55,31 +54,32 @@ bool configIface(nsj_t* nsj) {
 			PLOG_E("ioctl(SIOCSIFADDR, '%s')", nsj->njc.user_net().ip4().c_str());
 			return false;
 		}
-	}
 
-	/* Set Point-to-Point Destination Address (Host/GW) */
-	if (!nsj->njc.user_net().gw4().empty()) {
-		struct sockaddr_in* dst = (struct sockaddr_in*)(&ifr.ifr_dstaddr);
-		if (inet_pton(AF_INET, nsj->njc.user_net().gw4().c_str(), &addr) != 1) {
-			LOG_E("Cannot convert '%s' into an IPv4 GW address",
-			    nsj->njc.user_net().gw4().c_str());
+		/* Set Point-to-Point Destination Address (Host/GW) */
+		if (!nsj->njc.user_net().gw4().empty()) {
+			struct sockaddr_in* dst = (struct sockaddr_in*)(&ifr.ifr_dstaddr);
+			if (inet_pton(AF_INET, nsj->njc.user_net().gw4().c_str(), &addr) != 1) {
+				LOG_E("Cannot convert '%s' into an IPv4 GW address",
+				    nsj->njc.user_net().gw4().c_str());
+				return false;
+			}
+			dst->sin_family = AF_INET;
+			dst->sin_addr = addr;
+			if (ioctl(sock, SIOCSIFDSTADDR, &ifr) == -1) {
+				PLOG_E("ioctl(SIOCSIFDSTADDR, '%s')",
+				    nsj->njc.user_net().gw4().c_str());
+				return false;
+			}
+		}
+
+		/* Set Netmask to /32 for PtP link */
+		struct sockaddr_in* netmask = (struct sockaddr_in*)(&ifr.ifr_netmask);
+		netmask->sin_family = AF_INET;
+		netmask->sin_addr.s_addr = 0xFFFFFFFF;	// 255.255.255.255
+		if (ioctl(sock, SIOCSIFNETMASK, &ifr) == -1) {
+			PLOG_E("ioctl(SIOCSIFNETMASK, 255.255.255.255)");
 			return false;
 		}
-		dst->sin_family = AF_INET;
-		dst->sin_addr = addr;
-		if (ioctl(sock, SIOCSIFDSTADDR, &ifr) == -1) {
-			PLOG_E("ioctl(SIOCSIFDSTADDR, '%s')", nsj->njc.user_net().gw4().c_str());
-			return false;
-		}
-	}
-
-	/* Set Netmask to /32 for PtP link */
-	struct sockaddr_in* netmask = (struct sockaddr_in*)(&ifr.ifr_netmask);
-	netmask->sin_family = AF_INET;
-	netmask->sin_addr.s_addr = 0xFFFFFFFF;	// 255.255.255.255
-	if (ioctl(sock, SIOCSIFNETMASK, &ifr) == -1) {
-		PLOG_E("ioctl(SIOCSIFNETMASK, 255.255.255.255)");
-		return false;
 	}
 
 	/* Bring interface UP */
@@ -99,25 +99,28 @@ bool configIface(nsj_t* nsj) {
 		return false;
 	}
 
-	/* Add default route out of interface */
-	struct rtentry rt = {};
-	struct sockaddr_in* sdest = (struct sockaddr_in*)(&rt.rt_dst);
-	struct sockaddr_in* smask = (struct sockaddr_in*)(&rt.rt_genmask);
+	/* Add default IPv4 route out of interface */
+	if (!nsj->njc.user_net().ip4().empty()) {
+		struct rtentry rt = {};
+		struct sockaddr_in* sdest = (struct sockaddr_in*)(&rt.rt_dst);
+		struct sockaddr_in* smask = (struct sockaddr_in*)(&rt.rt_genmask);
 
-	sdest->sin_family = AF_INET;
-	sdest->sin_addr.s_addr = INADDR_ANY;
-	smask->sin_family = AF_INET;
-	smask->sin_addr.s_addr = INADDR_ANY;
+		sdest->sin_family = AF_INET;
+		sdest->sin_addr.s_addr = INADDR_ANY;
+		smask->sin_family = AF_INET;
+		smask->sin_addr.s_addr = INADDR_ANY;
 
-	rt.rt_flags = RTF_UP; /* Device route, no gateway necessary for PtP */
-	char rt_dev[IFNAMSIZ];
-	snprintf(rt_dev, sizeof(rt_dev), "%s", nsj->njc.user_net().ns_iface().c_str());
-	rt.rt_dev = rt_dev;
+		rt.rt_flags = RTF_UP; /* Device route, no gateway necessary for PtP */
+		char rt_dev[IFNAMSIZ];
+		snprintf(rt_dev, sizeof(rt_dev), "%s", nsj->njc.user_net().ns_iface().c_str());
+		rt.rt_dev = rt_dev;
 
-	if (ioctl(sock, SIOCADDRT, &rt) == -1) {
-		if (errno != EEXIST && errno != ENETUNREACH) {
-			PLOG_E("ioctl(SIOCADDRT, dev %s)", nsj->njc.user_net().ns_iface().c_str());
-			return false;
+		if (ioctl(sock, SIOCADDRT, &rt) == -1) {
+			if (errno != EEXIST && errno != ENETUNREACH) {
+				PLOG_E("ioctl(SIOCADDRT, dev %s)",
+				    nsj->njc.user_net().ns_iface().c_str());
+				return false;
+			}
 		}
 	}
 

@@ -22,14 +22,11 @@
 #include "mnt_newapi.h"
 
 #include <fcntl.h>
-// clang-format off
-/* https://github.com/google/nsjail/issues/250 */
 #include <sys/mount.h>
-// clang-format on
-#include <linux/mount.h>
 #include <sys/syscall.h>
 
 #include "logs.h"
+#include "missing_defs.h"
 #include "util.h"
 
 /*
@@ -80,6 +77,7 @@ std::unique_ptr<std::string> buildMountTree(nsj_t*, std::vector<mnt::mount_t>*) 
 
 #include "macros.h"
 #include "mnt.h"
+#include "mnt_options.h"
 
 namespace mnt {
 namespace newapi {
@@ -104,38 +102,15 @@ static bool applyMountFlags(
 	if (util::syscall(__NR_mount_setattr, (uintptr_t)fd, (uintptr_t)"",
 		(uintptr_t)(AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0)), (uintptr_t)&attr,
 		sizeof(attr)) < 0) {
+		const int saved_errno = errno;
 		if (log_error) {
 			PLOG_W("mount_setattr(fd=%d, flags=0x%" PRIx64 ")", fd,
 			    (uint64_t)attr.attr_set);
 		}
+		errno = saved_errno;
 		return false;
 	}
 	return true;
-}
-
-static bool isGenericMountOption(const std::string& opt) {
-	return opt == "ro" || opt == "rw" || opt == "nosuid" || opt == "suid" || opt == "nodev" ||
-	       opt == "dev" || opt == "noexec" || opt == "exec";
-}
-
-static void applyGenericMountOption(const std::string& opt, uintptr_t* flags) {
-	if (opt == "ro") {
-		*flags |= MS_RDONLY;
-	} else if (opt == "rw") {
-		*flags &= ~MS_RDONLY;
-	} else if (opt == "nosuid") {
-		*flags |= MS_NOSUID;
-	} else if (opt == "suid") {
-		*flags &= ~MS_NOSUID;
-	} else if (opt == "nodev") {
-		*flags |= MS_NODEV;
-	} else if (opt == "dev") {
-		*flags &= ~MS_NODEV;
-	} else if (opt == "noexec") {
-		*flags |= MS_NOEXEC;
-	} else if (opt == "exec") {
-		*flags &= ~MS_NOEXEC;
-	}
 }
 
 static unsigned long computeLegacyRemountFlags(const mount_t& mpt, const struct statvfs& vfs) {
@@ -182,141 +157,6 @@ static bool remountWithLegacyMount(const mount_t& mpt) {
 		PLOG_W("mount('%s', flags=%s)", mpt.dst.c_str(), mnt::flagsToStr(flags).c_str());
 		return false;
 	}
-	return true;
-}
-
-static bool openMountForRemount(mount_t* mpt, int parent_fd, const char* basename) {
-	mpt->fd = util::syscall(__NR_open_tree, (uintptr_t)parent_fd, (uintptr_t)basename,
-	    (uintptr_t)OPEN_TREE_CLOEXEC);
-	if (mpt->fd < 0) {
-		PLOG_W("open_tree(parent_fd, '%s')", basename);
-		return false;
-	}
-	mpt->mounted = true;
-	return true;
-}
-
-static bool createDirAt(int dir_fd, const char* path, mode_t mode) {
-	path = util::stripLeadingSlashes(path);
-	if (!path[0]) {
-		return true;
-	}
-	if (!util::isSafeContainmentPath(path)) {
-		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: '%s'", path);
-		return false;
-	}
-
-	/*
-	 * Walk one path component at a time with O_NOFOLLOW so a previously
-	 * planted symlink mount (-s) cannot redirect mkdirat/openat outside the
-	 * staging root. Multi-component mkdirat() follows intermediate symlinks.
-	 */
-	int prev_fd = dir_fd;
-	bool close_prev = false;
-	for (const auto& component : util::strSplit(path, '/')) {
-		if (component.empty()) {
-			continue;
-		}
-		if (component == "." || component == "..") {
-			LOG_E("Mount destination escapes containment via '%s' in '%s'",
-			    component.c_str(), path);
-			if (close_prev) {
-				close(prev_fd);
-			}
-			return false;
-		}
-
-		if (mkdirat(prev_fd, component.c_str(), mode) == -1 && errno != EEXIST) {
-			if (errno != EROFS || !util::existsAsDirAt(prev_fd, component.c_str())) {
-				PLOG_W("mkdirat(%d, '%s')", prev_fd, component.c_str());
-				if (close_prev) {
-					close(prev_fd);
-				}
-				return false;
-			}
-		}
-
-		int next_fd = TEMP_FAILURE_RETRY(
-		    openat(prev_fd, component.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-		if (next_fd == -1) {
-			PLOG_W("openat(%d, '%s', O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW)", prev_fd,
-			    component.c_str());
-			if (close_prev) {
-				close(prev_fd);
-			}
-			return false;
-		}
-		if (close_prev) {
-			close(prev_fd);
-		}
-		prev_fd = next_fd;
-		close_prev = true;
-	}
-	if (close_prev) {
-		close(prev_fd);
-	}
-	return true;
-}
-
-/* Open the parent directory of rel_dst under root_fd without following
- * symlinks; return the final basename for leaf operations. */
-static bool openParentAtNoFollow(
-    int root_fd, const char* rel_dst, int* parent_fd_out, std::string* basename_out) {
-	rel_dst = util::stripLeadingSlashes(rel_dst);
-	if (!rel_dst[0] || strcmp(rel_dst, ".") == 0) {
-		*parent_fd_out = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
-		if (*parent_fd_out < 0) {
-			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
-			return false;
-		}
-		*basename_out = ".";
-		return true;
-	}
-
-	const char* last_slash = strrchr(rel_dst, '/');
-	if (!last_slash) {
-		*parent_fd_out = TEMP_FAILURE_RETRY(fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
-		if (*parent_fd_out < 0) {
-			PLOG_W("fcntl(root_fd, F_DUPFD_CLOEXEC)");
-			return false;
-		}
-		*basename_out = rel_dst;
-		return true;
-	}
-
-	std::string parent(rel_dst, last_slash - rel_dst);
-	*basename_out = last_slash + 1;
-	if (basename_out->empty() || *basename_out == "." || *basename_out == "..") {
-		LOG_E("Unsafe mount destination basename in '%s'", rel_dst);
-		return false;
-	}
-	if (!createDirAt(root_fd, parent.c_str(), 0755)) {
-		return false;
-	}
-
-	/* Re-walk parent with O_NOFOLLOW to obtain the directory fd. */
-	int prev_fd = root_fd;
-	bool close_prev = false;
-	for (const auto& component : util::strSplit(parent, '/')) {
-		if (component.empty()) {
-			continue;
-		}
-		int next_fd = TEMP_FAILURE_RETRY(
-		    openat(prev_fd, component.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-		if (next_fd == -1) {
-			PLOG_W("openat(parent walk '%s')", component.c_str());
-			if (close_prev) {
-				close(prev_fd);
-			}
-			return false;
-		}
-		if (close_prev) {
-			close(prev_fd);
-		}
-		prev_fd = next_fd;
-		close_prev = true;
-	}
-	*parent_fd_out = prev_fd;
 	return true;
 }
 
@@ -370,9 +210,9 @@ static int createFilesystemMount(const mount_t& mpt) {
 		}
 	}
 
-	if (mpt.mpt->has_options()) {
-		for (const auto& opt : util::strSplit(mpt.mpt->options(), ',')) {
-			if (opt.empty() || isGenericMountOption(opt)) {
+	if (!mpt.fs_options.empty()) {
+		for (const auto& opt : util::strSplit(mpt.fs_options, ',')) {
+			if (opt.empty()) {
 				continue;
 			}
 			auto eq = opt.find('=');
@@ -455,6 +295,11 @@ static bool mountDynamicContentAt(mount_t* mpt, int root_fd, int parent_fd, cons
 
 	if (!applyMountFlags(mnt_fd, mpt->flags & ~MS_RDONLY)) {
 		LOG_W("Failed to apply mount flags to '%s'", basename);
+		if (mpt->flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC)) {
+			close(mnt_fd);
+			unlinkat(root_fd, src_rel.c_str(), 0);
+			return false;
+		}
 	}
 
 	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t)"", (uintptr_t)parent_fd,
@@ -464,13 +309,14 @@ static bool mountDynamicContentAt(mount_t* mpt, int root_fd, int parent_fd, cons
 		unlinkat(root_fd, src_rel.c_str(), 0);
 		return false;
 	}
-	close(mnt_fd);
-
 	if (unlinkat(root_fd, src_rel.c_str(), 0) == -1) {
 		PLOG_W("unlinkat(root_fd, '%s')", src_rel.c_str());
 	}
 
-	return openMountForRemount(mpt, parent_fd, basename);
+	/* Keep mnt_fd pinned to this attached mount for deferred remountPt(). */
+	mpt->fd = mnt_fd;
+	mpt->mounted = true;
+	return true;
 }
 
 static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
@@ -479,23 +325,77 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 		flags |= AT_RECURSIVE;
 	}
 
-	LOG_D("open_tree('%s', flags=0x%x)", mpt->src.c_str(), flags);
-	int mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
+	/*
+	 * Mount the inode that prepareMountPoint() opened and validated, not the
+	 * path again: re-resolving mpt->src here would let a rename/symlink swap
+	 * between validation and mount substitute an unrelated host directory.
+	 */
+	if (mpt->src_fd >= 0) {
+		LOG_D("open_tree(fd=%d, '%s', flags=0x%x)", mpt->src_fd, mpt->src.c_str(),
+		    flags | AT_EMPTY_PATH);
+	} else {
+		LOG_D("open_tree('%s', flags=0x%x)", mpt->src.c_str(), flags);
+	}
+	int mnt_fd;
+	if (mpt->src_fd >= 0) {
+		mnt_fd = syscall(__NR_open_tree, mpt->src_fd, "", flags | AT_EMPTY_PATH);
+		if (mnt_fd < 0 && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
+			/*
+			 * Kernels older than the AT_EMPTY_PATH support in open_tree(2) can
+			 * still clone the same inode through the descriptor's magic link.
+			 */
+			std::string fdpath = "/proc/self/fd/" + std::to_string(mpt->src_fd);
+			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, fdpath.c_str(), flags);
+			if (mnt_fd >= 0) {
+				LOG_D("open_tree('%s', flags=0x%x)", fdpath.c_str(), flags);
+			}
+		}
+		if (mnt_fd < 0) {
+			static bool warned = false;
+			if (!warned) {
+				warned = true;
+				LOG_W("open_tree(source fd) failed, falling back to the source path");
+			}
+			mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
+		}
+	} else {
+		mnt_fd = syscall(__NR_open_tree, AT_FDCWD, mpt->src.c_str(), flags);
+	}
 	if (mnt_fd < 0) {
 		PLOG_W("open_tree('%s')", mpt->src.c_str());
 		return false;
 	}
 
 	/*
-	 * Apply non-RO flags now; RO applied later via remount.
-	 * When the bind is recursive (MS_REC), open_tree above cloned the whole
-	 * subtree (AT_RECURSIVE), so the nosuid/nodev/noexec attributes must be
-	 * applied recursively as well -- otherwise nested submounts of the source
-	 * keep their original suid/dev/exec-permitting attributes inside the jail.
-	 * This mirrors the recursive read-only pass done later on the root.
+	 * Restrict cloned submounts now, but leave the top bind writable during
+	 * staging if its source was writable. Later mounts may need to create
+	 * targets beneath it. remountPt() makes the top read-only after staging,
+	 * while the original nested mounts remain read-only.
 	 */
-	if (!applyMountFlags(mnt_fd, mpt->flags & ~MS_RDONLY, true, (mpt->flags & MS_REC) != 0)) {
+	const bool recursive_ro = (mpt->flags & (MS_REC | MS_RDONLY)) == (MS_REC | MS_RDONLY);
+	struct statvfs original_vfs = {};
+	if (recursive_ro && fstatvfs(mnt_fd, &original_vfs) == -1) {
+		PLOG_W("fstatvfs(bind mount fd) for '%s'", basename);
+		close(mnt_fd);
+		return false;
+	}
+	const uintptr_t early_flags = recursive_ro ? mpt->flags : (mpt->flags & ~MS_RDONLY);
+	if (!applyMountFlags(mnt_fd, early_flags, true, (mpt->flags & MS_REC) != 0)) {
 		LOG_W("Failed to apply mount flags to '%s'", basename);
+		if (recursive_ro || (early_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC))) {
+			close(mnt_fd);
+			return false;
+		}
+	}
+	if (recursive_ro && !(original_vfs.f_flag & ST_RDONLY)) {
+		struct mount_attr writable_top = {};
+		writable_top.attr_clr = MOUNT_ATTR_RDONLY;
+		if (util::syscall(__NR_mount_setattr, (uintptr_t)mnt_fd, (uintptr_t)"",
+			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&writable_top, sizeof(writable_top)) < 0) {
+			PLOG_W("mount_setattr(clear top-level readonly) for '%s'", basename);
+			close(mnt_fd);
+			return false;
+		}
 	}
 
 	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t)"", (uintptr_t)parent_fd,
@@ -504,27 +404,29 @@ static bool doBindMountAt(mount_t* mpt, int parent_fd, const char* basename) {
 		close(mnt_fd);
 		return false;
 	}
-	close(mnt_fd);
 
-	return openMountForRemount(mpt, parent_fd, basename);
+	/* Keep mnt_fd pinned to this attached mount for deferred remountPt(). */
+	mpt->fd = mnt_fd;
+	mpt->mounted = true;
+	return true;
 }
 
-static bool mountSinglePointAt(mount_t* mpt, int root_fd) {
+static bool mountSinglePointAt(mount_t* mpt, int root_fd, int staging_fd) {
 	LOG_D("Mounting (new API): %s", mnt::describeMountPt(*mpt->mpt).c_str());
 
-	const char* rel_dst = util::stripLeadingSlashes(mpt->dst.c_str());
-	/* Empty / only-slashes dst means the jail root (represented as "."). */
-	if (!rel_dst[0]) {
-		rel_dst = ".";
-	} else if (!util::isSafeContainmentPath(rel_dst)) {
-		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: %s", QC(mpt->dst));
-		return false;
-	}
+	/* The bind source handle is only needed while the mount is being set up. */
+	defer {
+		if (mpt->src_fd >= 0) {
+			close(mpt->src_fd);
+			mpt->src_fd = -1;
+		}
+	};
 
 	int parent_fd = -1;
 	std::string basename;
-	if (!openParentAtNoFollow(root_fd, rel_dst, &parent_fd, &basename)) {
-		LOG_W("Failed to resolve mount destination parents for '%s'", rel_dst);
+	if (!mnt::openParentAtNoFollow(
+		root_fd, mpt->dst, mpt->is_dir && !mpt->mpt->is_symlink(), &parent_fd, &basename)) {
+		LOG_W("Failed to resolve mount destination parents for %s", QC(mpt->dst));
 		return false;
 	}
 	defer {
@@ -535,25 +437,21 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd) {
 		return mountSymlinkAt(mpt, parent_fd, basename.c_str());
 	}
 
-	if (mpt->is_dir) {
-		if (basename != "." && mkdirat(parent_fd, basename.c_str(), 0711) == -1 &&
-		    errno != EEXIST) {
-			if (errno != EROFS || !util::existsAsDirAt(parent_fd, basename.c_str())) {
-				PLOG_W("mkdirat(parent_fd, '%s')", basename.c_str());
-			}
-		}
-	} else {
-		int fd = openat(
-		    parent_fd, basename.c_str(), O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
-		if (fd >= 0) {
-			close(fd);
-		} else if (errno != EROFS || !util::existsAsRegAt(parent_fd, basename.c_str())) {
-			PLOG_W("openat(parent_fd, '%s', O_CREAT|O_NOFOLLOW)", basename.c_str());
-		}
+	/*
+	 * move_mount() below omits MOVE_MOUNT_T_SYMLINKS, so mounting a file
+	 * over a leaf symlink attaches directly to the symlink inode without
+	 * following it (supporting e.g. /etc/resolv.conf symlinks safely).
+	 */
+	if (!mnt::createMountTargetAt(parent_fd, basename.c_str(), mpt->is_dir, mpt->dst,
+		/*allow_file_over_symlink=*/true)) {
+		return false;
 	}
 
 	if (!mpt->mpt->src_content().empty()) {
-		return mountDynamicContentAt(mpt, root_fd, parent_fd, basename.c_str());
+		/* Dynamic-content scratch must be created on the writable staging tmpfs,
+		 * not on root_fd (which, after a root overmount, is the read-only visible
+		 * root used only for destination resolution). */
+		return mountDynamicContentAt(mpt, staging_fd, parent_fd, basename.c_str());
 	}
 
 	if (mpt->flags & MS_BIND) {
@@ -567,6 +465,10 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd) {
 
 	if (!applyMountFlags(mnt_fd, mpt->flags & ~MS_RDONLY)) {
 		LOG_W("Failed to apply mount flags to '%s'", basename.c_str());
+		if (mpt->flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC)) {
+			close(mnt_fd);
+			return false;
+		}
 	}
 
 	if (util::syscall(__NR_move_mount, (uintptr_t)mnt_fd, (uintptr_t)"", (uintptr_t)parent_fd,
@@ -575,20 +477,25 @@ static bool mountSinglePointAt(mount_t* mpt, int root_fd) {
 		close(mnt_fd);
 		return false;
 	}
-	close(mnt_fd);
 
-	return openMountForRemount(mpt, parent_fd, basename.c_str());
+	/* Keep mnt_fd pinned to this attached mount for deferred remountPt(). */
+	mpt->fd = mnt_fd;
+	mpt->mounted = true;
+	return true;
 }
 
-static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
+static bool prepareMountPoint(const nsjail::MountPt& proto, mount_t* out) {
 	mount_t mpt = {
 	    .mpt = &proto,
 	    .src = "",
 	    .dst = "",
+	    .fs_options = "",
 	    .flags = 0,
 	    .is_dir = true,
 	    .mounted = false,
+	    .submounts_restricted = false,
 	    .fd = -1,
+	    .src_fd = -1,
 	};
 
 	if (!proto.prefix_src_env().empty()) {
@@ -596,7 +503,7 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 			mpt.src = env;
 		} else {
 			LOG_W("Environment variable not set: %s", QC(proto.prefix_src_env()));
-			return mpt;
+			return false;
 		}
 	}
 	mpt.src += proto.src();
@@ -606,16 +513,14 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 			mpt.dst = env;
 		} else {
 			LOG_W("Environment variable not set: %s", QC(proto.prefix_dst_env()));
-			return mpt;
+			return false;
 		}
 	}
 	mpt.dst += proto.dst();
 
 	if (!util::isSafeContainmentPath(mpt.dst)) {
 		LOG_E("Mount destination escapes containment via '.'/'..'/NUL: %s", QC(mpt.dst));
-		/* Keep the unsafe dst so later mount steps fail closed rather than
-		 * treating a cleared path as the jail root. */
-		return mpt;
+		return false;
 	}
 
 	mpt.flags = proto.rw() ? 0 : (uintptr_t)MS_RDONLY;
@@ -632,8 +537,35 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 		mpt.flags |= MS_NOEXEC;
 	}
 	if (proto.has_options()) {
-		for (const auto& opt : util::strSplit(proto.options(), ',')) {
-			applyGenericMountOption(opt, &mpt.flags);
+		const bool is_bind = proto.is_bind() || !proto.src_content().empty();
+		std::string err;
+		if (!mnt::applyMountOptions(
+			proto.options(), is_bind, &mpt.flags, &mpt.fs_options, &err)) {
+			LOG_E("Invalid mount options for %s: %s", QC(mpt.dst), err.c_str());
+			return false;
+		}
+	}
+
+	/*
+	 * Anchor every bind source to a single O_PATH handle. doBindMountAt()
+	 * clones exactly this handle, so the object mounted is the object
+	 * inspected here even if the path is concurrently renamed or replaced.
+	 */
+	bool src_is_dir = false;
+	bool src_stat_ok = false;
+	if ((mpt.flags & MS_BIND) && !mpt.src.empty() && !mpt.mpt->is_symlink() &&
+	    mpt.mpt->src_content().empty()) {
+		struct stat st;
+		mpt.src_fd = TEMP_FAILURE_RETRY(open(mpt.src.c_str(), O_PATH | O_CLOEXEC));
+		if (mpt.src_fd == -1) {
+			PLOG_W("open('%s', O_PATH | O_CLOEXEC) for bind source", QC(mpt.src));
+		} else if (fstat(mpt.src_fd, &st) == -1) {
+			PLOG_W("fstat('%s') for bind source", QC(mpt.src));
+			close(mpt.src_fd);
+			mpt.src_fd = -1;
+		} else {
+			src_stat_ok = true;
+			src_is_dir = S_ISDIR(st.st_mode);
 		}
 	}
 
@@ -644,22 +576,35 @@ static mount_t prepareMountPoint(const nsjail::MountPt& proto) {
 	} else if (mpt.src.empty()) {
 		mpt.is_dir = true;
 	} else if (mpt.flags & MS_BIND) {
-		struct stat st;
-		mpt.is_dir = (stat(mpt.src.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+		/* An unreadable/absent source keeps is_dir=false so the mount fails. */
+		mpt.is_dir = src_stat_ok && src_is_dir;
 	} else {
 		mpt.is_dir = true;
 	}
 
-	return mpt;
+	*out = mpt;
+	return true;
 }
 
 bool isAvailable() {
-	if (util::kernelVersionAtLeast(6, 3, 0)) {
-		LOG_D("New mount API available (kernel >= 6.3)");
-		return true;
+	if (!util::kernelVersionAtLeast(6, 3, 0)) {
+		LOG_W("New mount API unavailable (kernel < 6.3)");
+		return false;
 	}
-	LOG_W("New mount API unavailable (kernel < 6.3)");
-	return false;
+	/*
+	 * Restricted or seccomp-filtered Linux >= 6.3 environments may return
+	 * ENOSYS for fsopen(2). EPERM before unshare(CLONE_NEWUSER) is expected
+	 * and still indicates that the syscall is supported.
+	 */
+	int fd = util::syscall(__NR_fsopen, (uintptr_t)"tmpfs", (uintptr_t)FSOPEN_CLOEXEC);
+	if (fd >= 0) {
+		close(fd);
+	} else if (errno == ENOSYS) {
+		LOG_W("New mount API unavailable (fsopen returned ENOSYS)");
+		return false;
+	}
+	LOG_D("New mount API available (kernel >= 6.3)");
+	return true;
 }
 
 bool remountPt(mnt::mount_t& mpt) {
@@ -667,14 +612,27 @@ bool remountPt(mnt::mount_t& mpt) {
 		return true;
 	}
 
-	close(mpt.fd);
+	const int fd = mpt.fd;
 	mpt.fd = -1;
+	defer {
+		close(fd);
+	};
 
-	if (!remountWithLegacyMount(mpt)) {
-		LOG_W("Failed to apply final flags to '%s'", mpt.dst.c_str());
-		return false;
+	/*
+	 * Apply final attributes directly to the pinned mount fd without AT_RECURSIVE:
+	 * doBindMountAt() already applied recursive attributes to cloned submounts
+	 * before attaching, and applying recursively here would clobber later writable
+	 * mounts staged beneath this mount point.
+	 */
+	if (applyMountFlags(fd, mpt.flags, /*log_error=*/true, /*recursive=*/false)) {
+		return true;
 	}
-	return true;
+	if (errno == ENOSYS && remountWithLegacyMount(mpt)) {
+		return true;
+	}
+
+	LOG_W("Failed to apply final flags to '%s'", mpt.dst.c_str());
+	return false;
 }
 
 std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t>* mounted_mpts) {
@@ -719,6 +677,18 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 	}
 	close(root_mfd);
 
+	/*
+	 * Keep the staging root out of any later recursive bind. Without this, a config
+	 * mount that recursively binds a host directory which happens to be an ancestor
+	 * of destdir (e.g. binding "/tmp" while destdir is "/tmp/nsjail.<uid>.root") would
+	 * clone this tmpfs into the jail before the per-mount restrictions applied in the
+	 * loop below, or the final read-only remount, ever reach it.
+	 */
+	if (mount(nullptr, destdir->c_str(), nullptr, MS_UNBINDABLE, nullptr) == -1) {
+		PLOG_E("mount('%s', MS_UNBINDABLE)", destdir->c_str());
+		return nullptr;
+	}
+
 	int root_fd =
 	    openat(AT_FDCWD, destdir->c_str(), O_RDONLY | O_CLOEXEC | O_PATH | O_DIRECTORY);
 	if (root_fd < 0) {
@@ -729,25 +699,85 @@ std::unique_ptr<std::string> buildMountTree(nsj_t* nsj, std::vector<mnt::mount_t
 		close(root_fd);
 	};
 
-	/* Build entire mount tree using fd-relative operations */
-	for (const auto& proto : nsj->njc.mount()) {
-		mount_t mpt = prepareMountPoint(proto);
+	/*
+	 * A writable directory to stage dynamic-content backing files in. This cannot be a
+	 * dup of root_fd: destdir is now MS_UNBINDABLE, and open_tree(OPEN_TREE_CLONE) on
+	 * anything nested inside an unbindable mount fails, including a single file, so
+	 * dynamic content gets its own detached tmpfs instead of sharing destdir's.
+	 */
+	int staging_fd = createDetachedTmpfs(16 * 1024 * 1024);
+	if (staging_fd < 0) {
+		LOG_E("Failed to create dynamic-content staging tmpfs");
+		return nullptr;
+	}
+	defer {
+		close(staging_fd);
+	};
 
-		if (!mountSinglePointAt(&mpt, root_fd)) {
+	/* Build entire mount tree using fd-relative operations */
+	bool root_overmounted = false;
+	for (const auto& proto : nsj->njc.mount()) {
+		mount_t mpt;
+		if (!prepareMountPoint(proto, &mpt)) {
+			if (proto.mandatory()) {
+				LOG_E("Failed to prepare mandatory mount point: %s",
+				    QC(proto.dst()));
+				return nullptr;
+			}
+			continue;
+		}
+
+		if (!mountSinglePointAt(&mpt, root_fd, staging_fd)) {
 			if (mpt.mpt->mandatory()) {
 				LOG_E("Failed to mount mandatory point: %s", QC(mpt.dst));
 				return nullptr;
 			}
 		}
 		mounted_mpts->push_back(mpt);
+
+		/*
+		 * A mount whose destination is the jail root -- the src:"/" dst:"/" bind that
+		 * --chroot inserts ahead of every other mount, or one from a config file --
+		 * is move_mount()ed over the staging root. root_fd was opened before that and
+		 * now refers to the tmpfs left *underneath* the new root, so every subsequent
+		 * mount point resolved through it is attached out of sight of the sandboxee:
+		 * its configured source is silently ignored for a destination that is already
+		 * a mount point, and the jail aborts for a plain-directory destination.
+		 *
+		 * Re-open root_fd against destdir whenever a root-destination mount was
+		 * processed so the rest of the tree is built on the now-visible root. This is
+		 * keyed on the destination alone, not on the mount having succeeded: if the
+		 * root mount half-completed (the overmount happened but the follow-up failed)
+		 * root_fd would otherwise be left stale, and if nothing was overmounted the
+		 * re-open simply returns an equivalent handle to the staging root.
+		 */
+		if (util::isSafeContainmentPath(mpt.dst) &&
+		    !util::stripLeadingSlashes(mpt.dst.c_str())[0]) {
+			if (mpt.mounted && !mpt.mpt->is_symlink()) {
+				root_overmounted = true;
+			}
+			int nroot = openat(AT_FDCWD, destdir->c_str(),
+			    O_RDONLY | O_CLOEXEC | O_PATH | O_DIRECTORY);
+			if (nroot < 0) {
+				PLOG_E("openat('%s') to refresh root fd", destdir->c_str());
+				return nullptr;
+			}
+			close(root_fd);
+			root_fd = nroot;
+		}
 	}
 
-	if (!nsj->is_root_rw) {
+	/*
+	 * If no mount replaced '/', harden the staging tmpfs root itself without
+	 * AT_RECURSIVE so later writable mounts (and their submounts) are not forced
+	 * read-only. When '/' was overmounted (e.g. --chroot /), that mount entry's
+	 * doBindMountAt() + remountPt() already control its and its submounts' RO state.
+	 */
+	if (!nsj->is_root_rw && !root_overmounted) {
 		struct mount_attr ro_attr = {};
 		ro_attr.attr_set = MOUNT_ATTR_RDONLY;
 		if (util::syscall(__NR_mount_setattr, (uintptr_t)root_fd, (uintptr_t)"",
-			(uintptr_t)(AT_EMPTY_PATH | AT_RECURSIVE), (uintptr_t)&ro_attr,
-			sizeof(ro_attr)) < 0) {
+			(uintptr_t)AT_EMPTY_PATH, (uintptr_t)&ro_attr, sizeof(ro_attr)) < 0) {
 			PLOG_E("mount_setattr(root_fd, MOUNT_ATTR_RDONLY)");
 			return nullptr;
 		}

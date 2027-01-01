@@ -5,18 +5,24 @@
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+
 #include "core.h"
 #include "encap.h"
+#include "flow_limit.h"
 #include "icmp.h"
 #include "logs.h"
 #include "macros.h"
 #include "policy.h"
 #include "tun.h"
+#include "udp_peer.h"
 
 namespace nstun {
 
@@ -431,7 +437,8 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		flow = it->second.get();
 		flow->last_active = time(NULL);
 	} else {
-		if (ctx->ipv4_udp_flows_by_key.size() >= NSTUN_MAX_FLOWS) {
+		if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
+			ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
 			LOG_W(
 			    "Maximum number of UDP flows (%zu) reached, dropping", NSTUN_MAX_FLOWS);
 			return;
@@ -557,9 +564,11 @@ void handle_udp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> paylo
 		/* Use the redirect destination stored in the flow at creation time.
 		 * Do NOT re-evaluate the rule - it may yield different results
 		 * for packets on an already-established flow. */
-		if (flow->redirect_ip4 && flow->redirect_port) {
-			dest_addr.sin_addr.s_addr = flow->redirect_ip4;
-			dest_addr.sin_port = htons(flow->redirect_port);
+		if (flow->is_redirected) {
+			dest_addr.sin_addr.s_addr =
+			    flow->redirect_ip4 ? flow->redirect_ip4 : ip->daddr;
+			dest_addr.sin_port =
+			    flow->redirect_port ? htons(flow->redirect_port) : htons(dest_port);
 		} else {
 			dest_addr.sin_addr.s_addr = ip->daddr;
 			dest_addr.sin_port = htons(dest_port);
@@ -605,34 +614,25 @@ static void handle_host_udp(Context* ctx, UdpFlow* flow) {
 	}
 
 	for (int i = 0; i < retval; ++i) {
-		uint8_t* data_ptr = bufs[i];
+		const uint8_t* data_ptr = bufs[i];
 		size_t data_len = msgs[i].msg_len;
 		struct sockaddr_storage* src_addr_storage = &src_addrs[i];
 
-		if (flow->use_socks5) {
-			if (data_len < sizeof(socks5_udp_hdr))
-				continue; /* Too short for any SOCKS5 UDP */
-			socks5_udp_hdr* hdr = reinterpret_cast<socks5_udp_hdr*>(data_ptr);
-			if (hdr->rsv != 0 || hdr->frag != 0) continue;
+		if (!udp_peer_matches_flow(*flow, *src_addr_storage)) {
+			LOG_W("Dropping UDP datagram from unexpected peer");
+			continue;
+		}
 
-			size_t header_len = 0;
-			if (hdr->atyp == SOCKS5_ATYP_IPV4) {
-				header_len = sizeof(socks5_udp_hdr); /* rsv+frag+atyp+ip4+port */
-			} else if (hdr->atyp == SOCKS5_ATYP_IPV6) {
-				header_len = sizeof(socks5_udp_hdr6); /* rsv+frag+atyp+ip6+port */
-			} else if (hdr->atyp == SOCKS5_ATYP_DOMAIN) {
-				if (data_len < 5) continue;
-				socks5_udp_hdr_domain* dhdr =
-				    reinterpret_cast<socks5_udp_hdr_domain*>(data_ptr);
-				header_len = 5 + dhdr->domain_len + 2;
-			} else {
+		if (flow->use_socks5) {
+			std::span<const uint8_t> unwrapped;
+			if (!socks5_udp_unwrap_for_flow(
+				*flow, std::span<const uint8_t>(data_ptr, data_len), &unwrapped)) {
+				LOG_W("Dropping SOCKS5 UDP datagram with invalid or unexpected "
+				      "peer header");
 				continue;
 			}
-
-			if (data_len < header_len) continue;
-
-			data_ptr += header_len;
-			data_len -= header_len;
+			data_ptr = unwrapped.data();
+			data_len = unwrapped.size();
 		}
 
 		udp_push_to_guest(ctx, flow, data_ptr, data_len, src_addr_storage);
@@ -695,6 +695,13 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				continue;
 			}
 			memcpy(&server6.sin6_addr, packet_dst6, sizeof(packet_dst6));
+			if (!rule_matches6(rule, NSTUN_DIR_HOST_TO_GUEST, NSTUN_PROTO_UDP,
+				client6->sin6_addr.s6_addr, server6.sin6_addr.s6_addr,
+				ntohs(client6->sin6_port), ntohs(server6.sin6_port))) {
+				LOG_W("Blocking inbound UDP6 datagram outside listener REDIRECT "
+				      "rule");
+				continue;
+			}
 
 			RuleResult policy = evaluate_rules6(ctx, NSTUN_DIR_HOST_TO_GUEST,
 			    NSTUN_PROTO_UDP, client6->sin6_addr.s6_addr, server6.sin6_addr.s6_addr,
@@ -714,8 +721,8 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 			}
 
 			FlowKey6 key6 = {};
-			bool has_redirect_ip6 =
-			    !IN6_IS_ADDR_UNSPECIFIED((const struct in6_addr*)rule.redirect_ip6);
+			const in6_addr redirect_addr = ip6_from_bytes(rule.redirect_ip6);
+			bool has_redirect_ip6 = !IN6_IS_ADDR_UNSPECIFIED(&redirect_addr);
 			if (has_redirect_ip6) {
 				memcpy(key6.saddr6, rule.redirect_ip6, sizeof(key6.saddr6));
 			} else {
@@ -732,8 +739,9 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow = it->second.get();
 				flow->last_active = time(NULL);
 			} else {
-				if (ctx->ipv6_udp_flows_by_key.size() >= NSTUN_MAX_FLOWS) {
-					LOG_W("Maximum number of IPv6 UDP flows reached, dropping");
+				if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
+					ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
+					LOG_W("Maximum number of UDP flows reached, dropping");
 					continue;
 				}
 				auto flow_ptr = std::make_unique<UdpFlow>();
@@ -768,6 +776,13 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				continue;
 			}
 			server_addr.sin_addr.s_addr = packet_dst4;
+			if (!rule_matches4(rule, NSTUN_DIR_HOST_TO_GUEST, NSTUN_PROTO_UDP,
+				client4->sin_addr.s_addr, server_addr.sin_addr.s_addr,
+				ntohs(client4->sin_port), ntohs(server_addr.sin_port))) {
+				LOG_W(
+				    "Blocking inbound UDP datagram outside listener REDIRECT rule");
+				continue;
+			}
 
 			RuleResult policy = evaluate_rules4(ctx, NSTUN_DIR_HOST_TO_GUEST,
 			    NSTUN_PROTO_UDP, client4->sin_addr.s_addr, server_addr.sin_addr.s_addr,
@@ -798,7 +813,8 @@ void handle_host_udp_accept(Context* ctx, int listen_fd, const nstun_rule_t& rul
 				flow = it->second.get();
 				flow->last_active = time(NULL);
 			} else {
-				if (ctx->ipv4_udp_flows_by_key.size() >= NSTUN_MAX_FLOWS) {
+				if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
+					ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
 					LOG_W("Maximum number of UDP flows reached, dropping");
 					continue;
 				}
@@ -919,9 +935,10 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		flow = it->second.get();
 		flow->last_active = time(NULL);
 	} else {
-		if (ctx->ipv6_udp_flows_by_key.size() >= NSTUN_MAX_FLOWS) {
-			LOG_W("Maximum number of IPv6 UDP flows (%zu) reached, dropping",
-			    NSTUN_MAX_FLOWS);
+		if (flow_limit_reached(ctx->ipv4_udp_flows_by_key.size(),
+			ctx->ipv6_udp_flows_by_key.size(), NSTUN_MAX_FLOWS)) {
+			LOG_W(
+			    "Maximum number of UDP flows (%zu) reached, dropping", NSTUN_MAX_FLOWS);
 			return;
 		}
 
@@ -1047,10 +1064,11 @@ void handle_udp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> paylo
 		 * Do NOT re-evaluate the rule for packets on an existing flow. */
 		bool has_redirect = !std::equal(std::begin(flow->redirect_ip6),
 		    std::end(flow->redirect_ip6), std::begin(std::array<uint8_t, IPV6_ADDR_LEN>{}));
-		if (has_redirect && flow->redirect_port) {
-			memcpy(
-			    &dest_addr.sin6_addr, flow->redirect_ip6, sizeof(dest_addr.sin6_addr));
-			dest_addr.sin6_port = htons(flow->redirect_port);
+		if (flow->is_redirected) {
+			memcpy(&dest_addr.sin6_addr, has_redirect ? flow->redirect_ip6 : ip->daddr,
+			    sizeof(dest_addr.sin6_addr));
+			dest_addr.sin6_port =
+			    flow->redirect_port ? htons(flow->redirect_port) : htons(dest_port);
 		} else {
 			memcpy(&dest_addr.sin6_addr, ip->daddr, sizeof(dest_addr.sin6_addr));
 			dest_addr.sin6_port = htons(dest_port);

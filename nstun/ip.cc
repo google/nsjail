@@ -81,7 +81,6 @@ void handle_ip4(Context* ctx, std::span<const uint8_t> payload) {
 		return;
 	}
 
-	const uint8_t* l4_payload = payload.data() + ihl;
 	size_t l4_len = tot_len - ihl;
 
 	/* Drop IP fragments: nstun does not reassemble, and non-first
@@ -97,18 +96,44 @@ void handle_ip4(Context* ctx, std::span<const uint8_t> payload) {
 		return;
 	}
 
-	if (ip->saddr != ctx->guest_ip4 && ip->saddr != 0) {
+	/*
+	 * Fail closed on unconfigured families: Context is value-initialized, so
+	 * if IPv4 was left unconfigured (user_net.ip4 empty), guest_ip4 defaults
+	 * to the unspecified address (0.0.0.0). Without an explicit configured
+	 * flag, a guest sending packets FROM 0.0.0.0 would spuriously match
+	 * guest_ip4 and be forwarded through the parent namespace despite the
+	 * operator never having enabled IPv4. Reject unconditionally.
+	 */
+	if (!ctx->ip4_configured) {
+		LOG_W("Dropping IPv4 packet: IPv4 is not configured for this guest");
+		return;
+	}
+
+	/*
+	 * Independently reject the unspecified source address as invalid rather
+	 * than ever treating it as a trusted fallback identity, even if
+	 * guest_ip4 were somehow still 0.0.0.0 despite ip4_configured being true
+	 * (e.g. a future caller constructing Context by hand).
+	 */
+	if (ip->saddr == htonl(INADDR_ANY)) {
+		LOG_W("Dropping IPv4 packet with unspecified (0.0.0.0) source address");
+		return;
+	}
+
+	if (ip->saddr != ctx->guest_ip4) {
 		LOG_W("Dropping packet with invalid source IP");
 		return;
 	}
 
-	/* SSRF gate: reject packets to loopback, link-local, broadcast, or INADDR_ANY.
-	 * This is the single authoritative check - L4 handlers rely on this
+	/* SSRF gate: reject packets to loopback, link-local, multicast, broadcast, or
+	 * INADDR_ANY. This is the single authoritative check - L4 handlers rely on this
 	 * and do NOT duplicate it. Redirect rules in policy may still target
 	 * loopback intentionally (admin-controlled). */
 	if (IN_LOOPBACK(ntohl(ip->daddr)) || ip4_is_link_local(ip->daddr) ||
-	    ip->daddr == htonl(INADDR_ANY) || ip->daddr == htonl(INADDR_BROADCAST)) {
-		LOG_W("Dropping packet destined to loopback, link-local, ANY, or broadcast: %s",
+	    ip4_is_multicast(ip->daddr) || ip->daddr == htonl(INADDR_ANY) ||
+	    ip->daddr == htonl(INADDR_BROADCAST)) {
+		LOG_W("Dropping packet destined to loopback, link-local, multicast, ANY, or "
+		      "broadcast: %s",
 		    ip4_to_string(ip->daddr).c_str());
 		return;
 	}
@@ -162,10 +187,36 @@ void handle_ip6(Context* ctx, std::span<const uint8_t> payload) {
 		return;
 	}
 
+	/*
+	 * Fail closed on unconfigured families: Context is value-initialized, so
+	 * if IPv6 was left unconfigured (user_net.ip6 empty), guest_ip6 defaults
+	 * to the unspecified address (::). Without an explicit configured flag,
+	 * a guest sending packets FROM :: would make the memcmp() below compare
+	 * equal and skip the ENTIRE source-filtering block (including the
+	 * link-local/site-local rejection), letting the packet through despite
+	 * the operator never having enabled IPv6. Reject unconditionally.
+	 */
+	if (!ctx->ip6_configured) {
+		LOG_W("Dropping IPv6 packet: IPv6 is not configured for this guest");
+		return;
+	}
+
+	const in6_addr src_addr = ip6_from_bytes(ip6->saddr);
+	const in6_addr dst_addr = ip6_from_bytes(ip6->daddr);
+
+	/*
+	 * Independently reject the unspecified source address as invalid rather
+	 * than ever treating it as a trusted fallback identity, even if
+	 * guest_ip6 were somehow still :: despite ip6_configured being true.
+	 */
+	if (IN6_IS_ADDR_UNSPECIFIED(&src_addr)) {
+		LOG_W("Dropping IPv6 packet with unspecified (::) source address");
+		return;
+	}
+
 	/* Source IP filtering */
 	if (memcmp(ip6->saddr, ctx->guest_ip6, IPV6_ADDR_LEN) != 0) {
-		if (IN6_IS_ADDR_LINKLOCAL((const struct in6_addr*)ip6->saddr) ||
-		    IN6_IS_ADDR_SITELOCAL((const struct in6_addr*)ip6->saddr)) {
+		if (IN6_IS_ADDR_LINKLOCAL(&src_addr) || IN6_IS_ADDR_SITELOCAL(&src_addr)) {
 			LOG_D("Dropping IPv6 packet with link/site-local source address: %s",
 			    ip6_to_string(ip6->saddr).c_str());
 			return;
@@ -181,7 +232,7 @@ void handle_ip6(Context* ctx, std::span<const uint8_t> payload) {
 	 * This is the single authoritative check - L4 handlers rely on this
 	 * and do NOT duplicate it. Redirect rules in policy may still target
 	 * ::1 intentionally (admin-controlled). */
-	if (IN6_IS_ADDR_UNSPECIFIED((const struct in6_addr*)ip6->daddr)) {
+	if (IN6_IS_ADDR_UNSPECIFIED(&dst_addr)) {
 		/* connect() to :: reaches ::1 on Linux, exactly as connect() to 0.0.0.0
 		 * reaches 127.0.0.1. Without this the guest would get at host loopback
 		 * services; handle_ip4() rejects INADDR_ANY for the same reason. */
@@ -189,28 +240,28 @@ void handle_ip6(Context* ctx, std::span<const uint8_t> payload) {
 		    ip6_to_string(ip6->daddr).c_str());
 		return;
 	}
-	if (IN6_IS_ADDR_LOOPBACK((const struct in6_addr*)ip6->daddr)) {
+	if (IN6_IS_ADDR_LOOPBACK(&dst_addr)) {
 		LOG_D("Dropping IPv6 packet to loopback: %s", ip6_to_string(ip6->daddr).c_str());
 		return;
 	}
-	if (IN6_IS_ADDR_V4MAPPED((const struct in6_addr*)ip6->daddr)) {
+	if (IN6_IS_ADDR_V4MAPPED(&dst_addr)) {
 		LOG_D("Dropping IPv6 packet to v4-mapped address (use IPv4 directly): %s",
 		    ip6_to_string(ip6->daddr).c_str());
 		return;
 	}
-	if (IN6_IS_ADDR_V4COMPAT((const struct in6_addr*)ip6->daddr)) {
+	if (IN6_IS_ADDR_V4COMPAT(&dst_addr)) {
 		LOG_D("Dropping IPv6 packet to v4-compatible address (deprecated): %s",
 		    ip6_to_string(ip6->daddr).c_str());
 		return;
 	}
-	if (IN6_IS_ADDR_LINKLOCAL((const struct in6_addr*)ip6->daddr) ||
-	    IN6_IS_ADDR_SITELOCAL((const struct in6_addr*)ip6->daddr) ||
+	if (IN6_IS_ADDR_LINKLOCAL(&dst_addr) ||
+	    IN6_IS_ADDR_SITELOCAL(&dst_addr) ||
 	    ip6_is_aws_local_service(ip6->daddr)) {
 		LOG_D("Dropping IPv6 packet to link/site-local or AWS local-service address: %s",
 		    ip6_to_string(ip6->daddr).c_str());
 		return;
 	}
-	if (IN6_IS_ADDR_MULTICAST((const struct in6_addr*)ip6->daddr)) {
+	if (IN6_IS_ADDR_MULTICAST(&dst_addr)) {
 		/* nstun is a TUN (L3) device and joins no groups; forwarding these
 		 * would emit guest multicast onto the host's network instead. */
 		LOG_D("Dropping IPv6 packet to multicast address: %s",

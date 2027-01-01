@@ -1,6 +1,9 @@
 #ifndef NSTUN_TCP_H_
 #define NSTUN_TCP_H_
 
+#include <stdint.h>
+#include <time.h>
+
 #include <deque>
 #include <span>
 #include <vector>
@@ -33,15 +36,23 @@ struct TcpFlow : public Flow {
 	ProxyMode proxy_mode = ProxyMode::NONE;
 	bool host_eof = false;
 	bool guest_eof = false;
+	bool guest_fin_acked = false;
 	bool fin_sent = false;
 	bool syn_acked = false;
 	bool fin_acked = false;
 
 	uint32_t seq_to_guest = 0;
+	uint32_t max_seq_to_guest = 0; /* SND.MAX: highest sequence number sent to guest */
 	uint32_t ack_from_guest = 0;
 
 	uint32_t seq_from_guest = 0;
 	uint32_t ack_to_guest = 0;
+
+	/* Guest receive window tracking (RFC 7323 window scale) and retransmit pacing */
+	uint32_t peer_window = 65535;
+	uint8_t peer_wscale = 0;
+	uint8_t dup_ack_count = 0;
+	time_t last_rto_activity = 0;
 
 	/* Buffer for data from host to guest (not yet ACKed) */
 	/* In a real TCP stack, this would handle retransmissions. */
@@ -58,6 +69,7 @@ struct TcpFlow : public Flow {
 
 	bool epoll_out_registered = false;
 	bool epoll_in_disabled = false;
+	bool host_fd_in_epoll = true;
 	bool inbound = false; /* true if flow is HOST_TO_GUEST */
 	~TcpFlow() override {
 		if (host_fd != -1) ::close(host_fd);
@@ -69,12 +81,13 @@ struct TcpFlow : public Flow {
 	void destroy(Context* ctx) override;
 };
 
-void tcp_send_packet4(
+bool tcp_send_packet4(
     Context* ctx, TcpFlow* flow, uint8_t flags, const uint8_t* data = nullptr, size_t len = 0);
-void tcp_send_packet6(
+bool tcp_send_packet6(
     Context* ctx, TcpFlow* flow, uint8_t flags, const uint8_t* data = nullptr, size_t len = 0);
 void tcp_destroy_flow(Context* ctx, TcpFlow* flow);
-void push_to_guest(Context* ctx, TcpFlow* flow);
+void push_to_guest(Context* ctx, TcpFlow* flow, bool single_segment = false);
+bool flush_to_host(Context* ctx, TcpFlow* flow);
 
 void handle_tcp4(Context* ctx, const ip4_hdr* ip, std::span<const uint8_t> payload);
 void handle_tcp6(Context* ctx, const ip6_hdr* ip, std::span<const uint8_t> payload);

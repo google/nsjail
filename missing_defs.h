@@ -36,7 +36,12 @@
 #if __has_include(<linux/close_range.h>)
 #include <linux/close_range.h>
 #endif
-#if __has_include(<linux/mount.h>)
+/*
+ * Skip <linux/mount.h> when <sys/mount.h> already defines the new mount API
+ * (e.g. unpatched glibc 2.36.0 conflicts on enum fsconfig_command / struct
+ * mount_attr) or when kernel headers predate <linux/mount.h> (Linux < 5.0).
+ */
+#if !defined(FSOPEN_CLOEXEC) && !defined(MOUNT_ATTR_SIZE_VER0) && __has_include(<linux/mount.h>)
 #include <linux/mount.h>
 #endif
 
@@ -376,6 +381,25 @@
  * New mount API constants and types
  * ========================================================================= */
 
+/*
+ * FSCONFIG_* are enum values in <linux/mount.h>, not #defines.
+ * We cannot use #if !defined() for enums, so we gate on FSOPEN_CLOEXEC,
+ * which was introduced alongside enum fsconfig_command in Linux 5.2
+ * (before the fallback #define for FSOPEN_CLOEXEC below).
+ */
+#if !defined(FSOPEN_CLOEXEC)
+enum {
+	FSCONFIG_SET_FLAG = 0,
+	FSCONFIG_SET_STRING = 1,
+	FSCONFIG_SET_BINARY = 2,
+	FSCONFIG_SET_PATH = 3,
+	FSCONFIG_SET_PATH_EMPTY = 4,
+	FSCONFIG_SET_FD = 5,
+	FSCONFIG_CMD_CREATE = 6,
+	FSCONFIG_CMD_RECONFIGURE = 7,
+};
+#endif /* !defined(FSOPEN_CLOEXEC) */
+
 #if !defined(FSOPEN_CLOEXEC)
 #define FSOPEN_CLOEXEC 0x00000001
 #endif
@@ -413,24 +437,9 @@
 #endif
 
 /*
- * FSCONFIG_* are enum values in <linux/mount.h>, not #defines.
- * We cannot use #if !defined() for enums, so we gate on a #define
- * that was introduced in the same header version (MOUNT_ATTR_RDONLY
- * was already handled above; we use MOUNT_ATTR_SIZE_VER0 as a proxy
- * for "the header defined the full new mount API").
+ * MOUNT_ATTR_SIZE_VER0 and struct mount_attr were added together in Linux 5.12.
  */
 #if !defined(MOUNT_ATTR_SIZE_VER0)
-enum {
-	FSCONFIG_SET_FLAG = 0,
-	FSCONFIG_SET_STRING = 1,
-	FSCONFIG_SET_BINARY = 2,
-	FSCONFIG_SET_PATH = 3,
-	FSCONFIG_SET_PATH_EMPTY = 4,
-	FSCONFIG_SET_FD = 5,
-	FSCONFIG_CMD_CREATE = 6,
-	FSCONFIG_CMD_RECONFIGURE = 7,
-};
-
 #define MOUNT_ATTR_SIZE_VER0 32
 
 struct mount_attr {
@@ -496,6 +505,22 @@ struct mount_attr {
 #define PR_SCHED_CORE_CREATE 1
 #define PR_SCHED_CORE_SCOPE_THREAD_GROUP 1
 #endif /* !defined(PR_SCHED_CORE) */
+
+#if !defined(PR_SET_MDWE)
+#define PR_SET_MDWE 65
+#endif /* !defined(PR_SET_MDWE) */
+
+#if !defined(PR_GET_MDWE)
+#define PR_GET_MDWE 66
+#endif /* !defined(PR_GET_MDWE) */
+
+#if !defined(PR_MDWE_REFUSE_EXEC_GAIN)
+#define PR_MDWE_REFUSE_EXEC_GAIN (1UL << 0)
+#endif /* !defined(PR_MDWE_REFUSE_EXEC_GAIN) */
+
+#if !defined(PR_MDWE_NO_INHERIT)
+#define PR_MDWE_NO_INHERIT (1UL << 1)
+#endif /* !defined(PR_MDWE_NO_INHERIT) */
 
 /* =========================================================================
  * SECCOMP_FILTER_FLAG_* flags
